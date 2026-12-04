@@ -32,7 +32,6 @@ A) IN BULK WITH TheMasterProfiler (best)
             Metal/       ...
             Punk/        ...
             Hard Rock/   ...
-            Pop/         ...
             Country/     (a new genre: just add a folder)
 
       Use mastered, released-quality files: WAV, AIFF, FLAC, OGG or MP3
@@ -97,7 +96,7 @@ WHERE THINGS LIVE
     macOS    ~/Library/Application Support/Castle Danger/The Master/Profiles/profiles.json
     Windows  %APPDATA%\Castle Danger\The Master\Profiles\profiles.json
 
-  Genre ids: rock, metal, punk, hardRock, pop. Keep ids the same when you
+  Genre ids: rock, metal, punk, hardRock. Keep ids the same when you
   update a genre so projects saved with a locked genre still find it.
 
   A pack records the analyser version. If a future update changes how
