@@ -1378,6 +1378,8 @@ MasterEditor::MasterEditor (MasterProcessor& p) : AudioProcessorEditor (&p), pro
     chainComps = { &chainView, &logViewport, &newRxButton, &stepList };
     for (auto* c : chainComps) addChildComponent (*c);
 
+    addChildComponent (updateBadge);
+    updateBadge.setFont (tex::stencil (13.0f));
     refreshGenres();
     setSize (1100, 744);
     setPage (0);
@@ -1583,6 +1585,7 @@ void MasterEditor::resized()
     logoArea  = { 112, 6, 410, 76 };
     badgeArea = { 548, 14, 260, 86 };
     crestArea = { 556, 19, 76, 76 };
+    updateBadge.setBounds (crestArea.getRight() + 6, badgeArea.getY() + 57, badgeArea.getRight() - crestArea.getRight() - 14, 18);   // over "WE MAKE MUSIC"
     controlArea = { 820, 14, 264, 86 };
     listenButton.setBounds (830, 36, 98, 30);
     resetButton.setBounds (933, 36, 56, 30);

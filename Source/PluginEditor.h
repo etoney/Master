@@ -2,6 +2,11 @@
 #include <juce_audio_processors/juce_audio_processors.h>
 #include <juce_gui_basics/juce_gui_basics.h>
 #include "PluginProcessor.h"
+#include "CDUpdate.h"
+
+#ifndef JucePlugin_VersionString
+ #define JucePlugin_VersionString "dev"
+#endif
 
 class MasterLookAndFeel : public juce::LookAndFeel_V4
 {
@@ -335,6 +340,8 @@ private:
 
     std::vector<Plate> plates;
     juce::Rectangle<int> logoArea, badgeArea, crestArea, controlArea, stripeArea, statusArea, tabsArea;
+    // "UPDATE" lamp on the Castle Danger plate, shown when the site lists a newer version
+    cdupdate::Badge updateBadge { "master", JucePlugin_VersionString, "https://castledangermusic.com/project/the-master-mix-system/#download" };
     juce::Image backdrop, logoImage;
     std::array<juce::Image, 3> backdropCache;
     juce::String statusText;
