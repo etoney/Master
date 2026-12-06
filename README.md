@@ -41,3 +41,11 @@ cmake --build build --config Release --target TheMaster_VST3 TheMasterProfiler
 ```
 
 Built with JUCE 8.0.15 (same as Dominatrix, Cutthroat, Torment, Possessed and Dead Air).
+
+## Update checker
+
+When the plugin window opens, the plugin checks <https://castledangermusic.com/wp-content/uploads/cdm/plugin-versions.json> on a background thread (at most once a day, shared by every Castle Danger plugin on the computer). If that file lists a newer version under the `master` key, a small **UPDATE** lamp appears on the Castle Danger plate; clicking it opens <https://castledangermusic.com/project/the-master-mix-system/#download>. The plugin never downloads or installs anything, and stays silent when offline. The code is `Source/CDUpdate.h`, identical in every Castle Danger plugin. (This lamp is separate from the main UPDATE button, which re-plans the chain.)
+
+**Releasing:** after a new Mix System build is downloadable on the site, raise `master`'s `version` in `wp-content/uploads/cdm/plugin-versions.json` on the site (CD Connect `write_file`). Don't raise it before the download is live, or users will be sent to the old build.
+
+To turn the check off on a machine, create an empty file named `no-update-check` in `~/Library/Application Support/Castle Danger/` (macOS) or `%APPDATA%\Castle Danger\` (Windows).
