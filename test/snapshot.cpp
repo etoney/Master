@@ -998,6 +998,55 @@ int main (int argc, char** argv)
                juce::String::formatted ("Low Blow DEPTH from the genre + a near-even fight (metal %.0f, rock %.0f dB), CROSSOVER %.0f Hz above the kick's thump",
                                         pm.params.at ("depth"), pr.params.at ("depth"), pm.params.at ("crossover")));
         check (std::abs (pm.params.at ("release") - 75.0f) < 0.5f && pm.why.joinIntoString (" ").contains ("250 ms"), "RELEASE from the gap between kicks (250 ms apart -> 75 ms)");
+
+        // ---- THE SPACE + AFTERLIFE: a song with a 1.5 s reverb tail after every stop, and the same song dry
+        {
+            auto spaceSong = [] (double t60, double tailDb)
+            {
+                auto rnd = std::make_shared<juce::Random> (11);
+                return Gen ([rnd, t60, tailDb] (int64_t i, int ch) -> float
+                {
+                    if (ch == 1) return 0.0f;   // mono: the right channel copies (see below)
+                    const double t = (double) i / SR, ph = std::fmod (t, 1.0);
+                    const double n = rnd->nextFloat() * 2.0 - 1.0;
+                    if (ph < 0.3) return (float) (0.3 * n);
+                    if (tailDb <= -90.0) return 0.0f;
+                    const double after = ph - 0.3;
+                    return (float) (0.3 * std::pow (10.0, tailDb / 20.0) * std::pow (10.0, -3.0 * after / t60) * n);
+                });
+            };
+            auto mono = [] (Gen g) { auto last = std::make_shared<float> (0.0f); return Gen ([g, last] (int64_t i, int ch) -> float { if (ch == 0) *last = g (i, 0); return *last; }); };
+            const auto wet = analyse (mono (spaceSong (1.5, -10.0)), 40.0), dry = analyse (mono (spaceSong (1.5, -100.0)), 40.0);
+            check (wet.hasSpace() && std::abs (wet.decay - 1.5f) < 0.45f && wet.tailDb > -25.0f,
+                   juce::String::formatted ("THE SPACE: a 1.5 s tail is measured as %.2f s (tail %.1f dB, %d stops)", wet.decay, wet.tailDb, wet.spaceEvents));
+            check (! dry.hasSpace() || dry.tailDb < wet.tailDb - 10.0f,
+                   juce::String::formatted ("THE SPACE: a dry song has no tail to measure (%d stops, tail %.1f dB)", dry.spaceEvents, dry.tailDb));
+            const auto fv = mst::Features::fromVar (wet.toVar());
+            check (fv.spaceEvents == wet.spaceEvents && std::abs (fv.decay - wet.decay) < 0.01f, "THE SPACE survives save/load");
+            const auto prof = mst::buildProfile ("myWet", "Wet Refs", { wet, wet });
+            check (prof.hasSpace() && std::abs (prof.spaceDecay - wet.decay) < 0.01f, "a profile from songs carries their space");
+
+            auto ex2 = [] (double bpm) { auto* o = new juce::DynamicObject(); o->setProperty ("bpm", bpm); return juce::var (o); };
+            mst::HelperInfo vox { "al1", "afterlife", "25_LeadVox", "Lead Vocal", ex2 (120.0) };
+            const auto pv = mst::planAfterlife (vox, dry, prof, 0);
+            check (pv.params.at ("rv_space") == 5.0f && std::abs (pv.params.at ("rv_predelay") - 62.5f) < 0.2f && pv.params.at ("rv_duck") > 0.0f
+                   && std::abs (pv.params.at ("rv_decay") - std::round (wet.decay * 10.0f) / 10.0f) < 0.11f && pv.params.count ("dl_on") == 0,
+                   "Afterlife on a lead vocal: a plate, the reference's decay, a 1/32-note pre-delay at 120 BPM (62.5 ms), ducking; the delay left alone ("
+                   + pv.note + ")");
+            mst::HelperInfo drums { "al2", "afterlife", "DrumBus", "", ex2 (120.0) };
+            const auto pd = mst::planAfterlife (drums, dry, prof, 0);
+            check (pd.role == "Drums" && pd.params.at ("rv_space") == 0.0f && pd.params.at ("rv_decay") < pv.params.at ("rv_decay"),
+                   "Afterlife on a drum bus (found by its name): a tight chamber, shorter than the vocal's (" + pd.note + ")");
+            mst::HelperInfo bassR { "al3", "afterlife", "Bass DI", "Bass", ex2 (120.0) };
+            check (mst::planAfterlife (bassR, dry, prof, 0).params.at ("rv_send") == 0.0f, "Afterlife on the bass: no reverb (it only muddies the low end)");
+            const auto pvWet = mst::planAfterlife (vox, wet, prof, 0), pvDry = mst::planAfterlife (vox, dry.hasSpace() ? dry : wet, prof, 0);
+            mst::Features drier = wet; drier.tailDb = wet.tailDb - 6.0f;
+            const auto pMore = mst::planAfterlife (vox, drier, prof, 0);
+            check (pMore.params.at ("rv_send") > pvWet.params.at ("rv_send") && pMore.why.joinIntoString (" ").contains ("louder than your mix"),
+                   juce::String::formatted ("a mix drier than the reference gets more SEND (%.0f%% vs %.0f%%)", pMore.params.at ("rv_send"), pvWet.params.at ("rv_send")));
+            check (mst::planAfterlife (vox, dry, prof, 8).params.at ("rv_space") == 8.0f, "a LOADED IR is kept");
+            juce::ignoreUnused (pvDry);
+        }
         const auto pa = mst::planLowBlow (lb, c2, byId ("rock"));
         check (pa.params.at ("depth") == 2.0f && pa.params.at ("crossover") == 90.0f, "barely overlapping: lighter DEPTH, crossover 90 Hz for a sub kick");
         mst::HelperInfo noSide = lb; noSide.extra = ex ({ { "sidechain", false } });

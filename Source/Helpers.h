@@ -508,4 +508,116 @@ inline TrackPlan planTrackDom (const HelperInfo& h, const TrackInfo* t, const Ge
     p.note = "SAT " + juce::String (juce::roundToInt (sat)) + "% " + (heavy ? "WHIP" : "TUBE") + "  //  MATCH ON";
     return p;
 }
+
+//------------------------------------------------------------------------------
+// AFTERLIFE (reverb): the space, matched to the reference. On a vocal it's a plate that ducks under the
+// words and starts after a tempo-locked pre-delay, so the words stay up front; on drums a tight room;
+// on guitars a short room; on a bus or the whole mix, the reference's own space. DECAY comes from how
+// long the reference songs ring after a stop (or the genre's usual space), shorter on drums and guitars;
+// SEND from how wet the reference is against your mix. The delay is left exactly as you set it.
+inline juce::String afterlifeRoleOf (const HelperInfo& h)
+{
+    if (h.role.isNotEmpty() && h.role != "Other") return h.role;
+    const auto n = h.track;
+    auto has = [&] (std::initializer_list<const char*> words) { for (auto* w : words) if (n.containsIgnoreCase (w)) return true; return false; };
+    if (has ({ "bvox", "backing", "bckng", "harmony", "choir" })) return "Backing Vocals";
+    if (has ({ "vox", "vocal", "voice", "vx", "sing" })) return "Lead Vocal";
+    if (has ({ "drum", "kit", "snare", "kick", "tom", "room", "ovh", "overhead" })) return "Drums";
+    if (has ({ "gtr", "guitar" })) return "Rhythm Guitar";
+    if (has ({ "bass" })) return "Bass";
+    if (has ({ "key", "synth", "pad", "piano", "organ" })) return "Keys / Pads";
+    return "Mix";
+}
+
+struct SpaceTarget { float decay = 1.6f, tailDb = -24.0f; bool measured = false; };
+inline SpaceTarget spaceOf (const GenreProfile& g)
+{
+    SpaceTarget t;
+    if (g.hasSpace()) { t.decay = juce::jlimit (0.3f, 6.0f, g.spaceDecay); t.tailDb = g.spaceTailDb; t.measured = true; return t; }
+    const auto G = genreKey (g);   // the usual space when the profile has no measured songs
+    if (G == "metal")         { t.decay = 1.0f; t.tailDb = -28.0f; }
+    else if (G == "punk")     { t.decay = 0.9f; t.tailDb = -28.0f; }
+    else if (G == "hardrock") { t.decay = 1.3f; t.tailDb = -25.0f; }
+    else if (G == "rock")     { t.decay = 1.5f; t.tailDb = -24.0f; }
+    else                      { t.decay = 1.8f; t.tailDb = -22.0f; }
+    return t;
+}
+
+inline TrackPlan planAfterlife (const HelperInfo& h, const Features& mix, const GenreProfile& g, int currentSpace)
+{
+    auto p = makeHelperPlan (h, "Reverb");
+    const auto role = afterlifeRoleOf (h);
+    p.role = role;
+    const auto sp = spaceOf (g);
+    const bool vocal = isLeadVocal (role) || roleIs (role, { "Lead Vocal", "Backing" }), back = roleIs (role, { "Backing" });
+    const bool drums = roleIs (role, { "Kick", "Snare", "Drums" });
+    const bool guitar = roleIs (role, { "Rhythm", "Lead Guitar" });
+    const bool bass = roleIs (role, { "Bass" });
+    const bool keys = roleIs (role, { "Keys" });
+
+    // the space itself: a plate on vocals, a tight chamber on drums and guitars; a loaded IR is kept
+    int space = currentSpace;
+    juce::String spaceWhy;
+    if (currentSpace != 8)   // 8 = LOADED IR: your own impulse response stays
+    {
+        if (vocal)                 { space = 5; spaceWhy = "IRON PLATE: the classic vocal reverb, dense and smooth, so the voice gets a tail without a room around it"; }
+        else if (drums || guitar)  { space = 0; spaceWhy = "CHAMBER: a small, tight room that thickens " + juce::String (drums ? "the kit" : "the guitars") + " without washing them out"; }
+        else                       { space = 6; spaceWhy = "MAUSOLEUM: a bright hall that sits behind the whole mix"; }
+    }
+    else spaceWhy = "LOADED IR: your own impulse response stays";
+
+    // decay: the reference's space, shorter on drums and guitars so the hits and chugs stay tight
+    const float factor = vocal ? 1.0f : (drums ? 0.6f : (guitar ? 0.7f : (keys ? 1.2f : 1.0f)));
+    const float decay = std::round (juce::jlimit (0.3f, 6.0f, sp.decay * factor) * 10.0f) / 10.0f;
+    juce::String decayWhy = sp.measured
+        ? g.name + "'s songs ring for about " + juce::String (sp.decay, 1) + " s after a stop"
+        : juce::String ("the usual space for ") + g.name + " (about " + juce::String (sp.decay, 1) + " s)";
+    if (factor < 0.95f) decayWhy << ", shorter here so " << (drums ? "the hits" : "the chugs") << " stay tight";
+    else if (factor > 1.05f) decayWhy << ", a little longer behind sustained keys";
+
+    // pre-delay: tempo-locked, so the reverb lands in the groove behind the dry sound
+    const double bpm = h.extra.getProperty ("bpm", 0.0);
+    const double beatMs = bpm > 30.0 ? 60000.0 / bpm : 500.0;
+    const double div = vocal ? 8.0 : (drums ? 16.0 : 8.0);   // 1/32 note on vocals and guitars, 1/64 on drums
+    const float pre = (float) juce::jlimit (vocal ? 20.0 : 0.0, vocal ? 120.0 : 40.0, std::round (beatMs / div * 10.0) / 10.0);
+    const juce::String preWhy = bpm > 30.0
+        ? "a " + juce::String (div == 8.0 ? "1/32" : "1/64") + " note at " + juce::String (juce::roundToInt ((float) bpm)) + " BPM, so the tail starts in time with the song"
+            + (vocal ? " and the words land dry and clear before it" : "")
+        : juce::String ("the song's tempo isn't known yet (press play once), so a usual ") + (vocal ? "vocal" : "short") + " pre-delay";
+
+    // how wet: a starting point per part, then up or down by how much wetter or drier the reference is
+    float send = vocal ? (back ? 22.0f : 16.0f) : (drums ? 10.0f : (guitar ? 8.0f : (keys ? 20.0f : 12.0f)));
+    juce::String sendWhy = "a usual amount for " + juce::String (vocal ? (back ? "backing vocals" : "a lead vocal") : (drums ? "drums" : (guitar ? "guitars" : (keys ? "keys" : "a reverb bus"))));
+    if (mix.hasSpace())
+    {
+        const float wetter = juce::jlimit (-6.0f, 6.0f, sp.tailDb - mix.tailDb);   // + = the reference is wetter than your mix
+        if (std::abs (wetter) >= 1.5f)
+        {
+            send = juce::jlimit (0.0f, 60.0f, send * std::pow (10.0f, wetter / 20.0f));
+            sendWhy << (wetter > 0 ? ", more because " : ", less because ") << g.name << "'s tails are " << juce::String (std::abs (wetter), 1)
+                    << " dB " << (wetter > 0 ? "louder" : "quieter") << " than your mix's";
+        }
+    }
+    if (bass) { send = 0.0f; sendWhy = "reverb on the bass only muddies the low end; it stays dry"; }
+    send = std::round (send * 10.0f) / 10.0f;
+
+    p.params["rv_on"] = 1.0f; p.params["rv_space"] = (float) space; p.params["rv_decay"] = decay; p.params["rv_predelay"] = pre;
+    p.params["rv_send"] = send;
+    p.params["rv_lowcut"] = vocal ? 300.0f : (drums ? 250.0f : 300.0f);
+    p.params["rv_highcut"] = vocal ? 9000.0f : (drums ? 8000.0f : 7000.0f);
+    p.params["rv_duck"] = vocal && ! back ? 35.0f : 0.0f;
+    p.params["dry"] = 100.0f;
+
+    p.why.add (spaceWhy + ".");
+    p.why.add ("DECAY " + juce::String (decay, 1) + " s: " + decayWhy + ".");
+    p.why.add ("PRE-DELAY " + juce::String (juce::roundToInt (pre)) + " ms: " + preWhy + ".");
+    p.why.add ("SEND " + juce::String (juce::roundToInt (send)) + "%: " + sendWhy + ".");
+    p.why.add ("LOW CUT " + juce::String (juce::roundToInt (p.params["rv_lowcut"])) + " Hz, HIGH CUT " + juce::String (p.params["rv_highcut"] / 1000.0f, 1)
+               + " kHz: the reverb stays out of the low end (no mud) and off the esses and cymbals.");
+    if (p.params["rv_duck"] > 0.0f) p.why.add ("DUCK 35%: the reverb pulls back while the vocal sings and blooms in the gaps, so the words stay clear.");
+    p.why.add ("DELAY: left as you set it (and your section lanes too).");
+    if (! mix.hasSpace()) p.why.add ("Your mix had too few clean stops to measure its space: SEND is a starting point. REFINE after a listen.");
+    p.note = "SEND " + juce::String (juce::roundToInt (send)) + "%  //  DECAY " + juce::String (decay, 1) + " s  //  PRE " + juce::String (juce::roundToInt (pre)) + " ms";
+    return p;
+}
 } // namespace mst
