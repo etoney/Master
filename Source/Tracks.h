@@ -237,16 +237,20 @@ inline TracksResult planTracks (const Features& mix, const GenreProfile& g, std:
     //     bass and rhythm guitars under them, the rest of the kit, backing vocals and keys behind. Measured
     //     where each group actually plays (100 ms steps); the lead vocal where the band is loudest while it
     //     sings, so a vocal buried only in the loud choruses counts,
-    //     and a solo that plays alone isn't judged against the whole band. Moves are TRIMs on the Servants;
+    //     and a solo that plays alone isn't judged against the whole band. The lead vocal is its main track
+    //     alone; its doubles (lead tracks that sing mostly along with it) sit 12 dB under it, so they
+    //     thicken it and never take it over. Moves are faders (Overlord) or TRIMs on the Servants;
     //     everything after this (tone, unmasking, compression) is planned from the balanced mix.
     bool balanced = false;
     {
-        enum { gKick, gSnare, gKit, gBass, gRhythm, gLeadGtr, gLeadVox, gBackVox, gKeys, gOther, gN };
+        enum { gKick, gSnare, gKit, gBass, gRhythm, gLeadGtr, gLeadVox, gBackVox, gKeys, gOther, gDouble, gN };
         static const char* gName[gN] = { "the kick", "the snare", "the rest of the kit", "the bass", "the rhythm guitars", "the lead guitar",
-                                         "the lead vocal", "the backing vocals", "the keys", "this track" };
+                                         "the lead vocal", "the backing vocals", "the keys", "this track", "a double of the lead" };
+        // a double of the lead vocal sits this far under the main lead: it thickens the lead, never takes it over
+        constexpr double kDoubleUnderLead = 12.0;
         // how much of the mix each group should make when everything plays at once (power, rock/metal):
         // the vocal on top, kick + snare as loud as the guitars together, the bass just under them
-        static const double weight[gN] = { 0.12, 0.12, 0.08, 0.14, 0.20, 0.20, 0.26, 0.06, 0.04, 0.03 };
+        static const double weight[gN] = { 0.12, 0.12, 0.08, 0.14, 0.20, 0.20, 0.26, 0.06, 0.04, 0.03, 0.0 };
         auto groupOf = [] (const juce::String& r) -> int
         {
             if (isLeadVocal (r)) return gLeadVox;
@@ -269,11 +273,58 @@ inline TracksResult planTracks (const Features& mix, const GenreProfile& g, std:
             std::array<std::vector<double>, gN> gp;                     // each group's power into the mix, per step
             for (auto& v : gp) v.assign (T, 0.0);
             std::array<int, gN> members {};
+            for (size_t i = 0; i < n; ++i) grp[i] = groupOf (plans[i].role);
+
+            // the main lead and its doubles: the lead track that sings the most is the main one; another
+            // lead track that sings mostly while it does (60 % or more of its own time) is a double. The
+            // vocal is judged on the main lead alone (a lead singing by itself mustn't be buried), and each
+            // double is kept kDoubleUnderLead under it wherever they sing together.
+            std::vector<double> doubleExtra (n, 0.0);
+            int mainLead = -1;
+            {
+                auto activeOf = [&] (size_t i)
+                {
+                    std::vector<char> a (T, 0);
+                    auto sorted = tracks[i].series;
+                    std::sort (sorted.begin(), sorted.end());
+                    const double loud = sorted[(size_t) (0.95 * (double) (T - 1))];
+                    if (loud > 0) for (size_t k = 0; k < T; ++k) a[k] = tracks[i].series[k] >= loud * 0.01 ? 1 : 0;
+                    return a;
+                };
+                std::vector<std::vector<char>> act (n);
+                int best = 0;
+                for (size_t i = 0; i < n; ++i)
+                    if (grp[i] == gLeadVox)
+                    {
+                        act[i] = activeOf (i);
+                        const int cnt = (int) std::count (act[i].begin(), act[i].end(), 1);
+                        if (cnt > best) { best = cnt; mainLead = (int) i; }
+                    }
+                if (mainLead >= 0)
+                    for (size_t i = 0; i < n; ++i)
+                    {
+                        if (grp[i] != gLeadVox || (int) i == mainLead) continue;
+                        double both = 0, mine = 0, pd = 0, pm = 0;
+                        for (size_t k = 0; k < T; ++k)
+                        {
+                            if (! act[i][k]) continue;
+                            ++mine;
+                            if (! act[(size_t) mainLead][k]) continue;
+                            ++both;
+                            pd += gains[i] * (double) tracks[i].series[k];
+                            pm += gains[(size_t) mainLead] * (double) tracks[(size_t) mainLead].series[k];
+                        }
+                        if (mine < 30 || both < 0.6 * mine || pd <= 0 || pm <= 0) continue;
+                        const double diff = 10.0 * std::log10 (pd / pm);   // the double against the main lead, dB
+                        doubleExtra[i] = juce::jlimit (-18.0, 6.0, -kDoubleUnderLead - diff);
+                        grp[i] = gDouble;
+                    }
+            }
             for (size_t i = 0; i < n; ++i)
             {
-                grp[i] = groupOf (plans[i].role);
                 ++members[(size_t) grp[i]];
-                for (size_t k = 0; k < T; ++k) gp[(size_t) grp[i]][k] += gains[i] * (double) tracks[i].series[k];
+                const double gk = grp[i] == gDouble ? std::pow (10.0, doubleExtra[i] / 10.0) : 1.0;
+                for (size_t k = 0; k < T; ++k) gp[(size_t) grp[i]][k] += gk * gains[i] * (double) tracks[i].series[k];
             }
             // where a group plays: within 20 dB of its own loud parts
             std::array<std::vector<char>, gN> on;
@@ -298,7 +349,7 @@ inline TracksResult planTracks (const Features& mix, const GenreProfile& g, std:
                 for (int gI = 0; gI < gN; ++gI)
                 {
                     err[(size_t) gI] = 0;
-                    if (onCount[(size_t) gI] < 30) continue;
+                    if (gI == gDouble || onCount[(size_t) gI] < 30) continue;
                     std::vector<double> d;
                     d.reserve ((size_t) onCount[(size_t) gI]);
                     // the lead vocal is judged where the band is loudest while it sings (the choruses, where a
@@ -354,14 +405,30 @@ inline TracksResult planTracks (const Features& mix, const GenreProfile& g, std:
                 for (int gI = 0; gI < gN; ++gI)
                     if (members[(size_t) gI] > 0 && onCount[(size_t) gI] >= 30) { sw += weight[gI]; sm += weight[gI] * trim[(size_t) gI]; }
                 if (sw > 0) for (auto& v : trim) v -= sm / sw;
+                trim[(size_t) gDouble] = trim[(size_t) gLeadVox];   // the doubles follow the lead
             }
             // keep the whole mix about where it was: nothing goes up more than it has to
             double top = 0;
-            for (int gI = 0; gI < gN; ++gI) if (members[(size_t) gI] > 0 && onCount[(size_t) gI] >= 30) top = std::max (top, trim[(size_t) gI]);
+            for (int gI = 0; gI < gN; ++gI) if (gI != gDouble && members[(size_t) gI] > 0 && onCount[(size_t) gI] >= 30) top = std::max (top, trim[(size_t) gI]);
             const double lift = juce::jmax (0.0, top - 4.0);
+            // the doubles: the lead's move plus whatever puts each one kDoubleUnderLead under the main lead
+            for (size_t i = 0; i < n; ++i)
+            {
+                if (grp[i] != gDouble) continue;
+                const double t = std::round ((trim[(size_t) gLeadVox] - lift + doubleExtra[i]) * 2.0) / 2.0;
+                if (std::abs (t) < 1.0) continue;
+                balanced = true;
+                const double gk = std::pow (10.0, t / 10.0);
+                for (int b = 0; b < kNumBands; ++b) { tot[(size_t) b] -= c[i][(size_t) b] * (1.0 - gk); all -= c[i][(size_t) b] * (1.0 - gk); c[i][(size_t) b] *= gk; }
+                auto& p = plans[i];
+                if (levelsOnFaders) p.faderDb = (float) t; else p.trimDb = (float) t;
+                p.why.add (juce::String (levelsOnFaders ? "BALANCE (FADER) " : "BALANCE ") + juce::String (t > 0 ? "+" : "") + juce::String (t, 1)
+                           + " dB: a double of " + plans[(size_t) mainLead].name + ". Doubles sit about " + juce::String (kDoubleUnderLead, 0)
+                           + " dB under the main lead where they sing together, so they thicken it and never take it over.");
+            }
             for (int gI = 0; gI < gN; ++gI)
             {
-                if (members[(size_t) gI] == 0 || onCount[(size_t) gI] < 30) continue;
+                if (gI == gDouble || members[(size_t) gI] == 0 || onCount[(size_t) gI] < 30) continue;
                 double t = std::round ((trim[(size_t) gI] - lift) * 2.0) / 2.0;   // half-dB steps
                 if (std::abs (t) < 1.5) continue;                                // within 1.5 dB of its place: leave it
                 balanced = true;
@@ -375,7 +442,7 @@ inline TracksResult planTracks (const Features& mix, const GenreProfile& g, std:
                     if (levelsOnFaders) p.faderDb = (float) t; else p.trimDb = (float) t;
                     p.why.add (juce::String (levelsOnFaders ? "BALANCE (FADER) " : "BALANCE ") + juce::String (t > 0 ? "+" : "") + juce::String (t, 1) + " dB: " + gName[gI] + " sat about "
                                + juce::String (std::abs (was), 1) + " dB " + (was < 0 ? "under" : "over") + " " + (gI == gKit || gI == gRhythm || gI == gBackVox || gI == gKeys ? "their" : "its")
-                               + " place in a " + G + " balance" + (gI == gLeadVox ? " in the loudest parts (where a vocal gets buried)" : "")
+                               + " place in a " + G + " balance" + (gI == gLeadVox ? (mainLead >= 0 && members[(size_t) gDouble] > 0 ? " in the loudest parts, judged on the main lead without its doubles" : " in the loudest parts (where a vocal gets buried)") : "")
                                + ". Levels first, then tone: everything below is planned from the balanced mix.");
                 }
             }

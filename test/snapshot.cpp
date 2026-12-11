@@ -487,6 +487,23 @@ int main (int argc, char** argv)
             bool none = true; for (auto& tp : rok.tracks) none = none && std::abs (tp.trimDb) < 0.01f;
             juce::String moved; for (auto& tp : rok.tracks) if (std::abs (tp.trimDb) >= 0.01f) moved << tp.name << " " << juce::String (tp.trimDb, 1) << " ";
             check (none, "BALANCE: a mix already in balance gets no level moves " + moved);
+            // a lead with two doubles at its own level, singing along 70 % of the time: the doubles go
+            // 12 dB under the main lead, and the vocal is judged on the main lead alone
+            {
+                auto dbl = ok; auto dMix = okMix;
+                for (int d = 0; d < 2; ++d)
+                {
+                    mst::TrackInfo x = ok[4];
+                    x.id = "dbl" + juce::String (d); x.name = "Lead Double " + juce::String (d + 1);
+                    for (int k = 0; k < T; ++k) { if (k < T * 3 / 10) x.series[(size_t) k] = 0.0f; dMix[(size_t) k] += x.series[(size_t) k]; }
+                    dbl.push_back (x);
+                }
+                const auto rd = mst::planTracks (mix, rock, dbl, dMix, {}, {}, true, true);
+                const float gap = rd.tracks[5].faderDb - rd.tracks[4].faderDb;
+                check (std::abs (gap + 12.0f) <= 1.0f && std::abs (rd.tracks[6].faderDb - rd.tracks[5].faderDb) < 0.01f
+                       && rd.tracks[5].why.joinIntoString (" ").contains ("a double of Lead Vocal"),
+                       juce::String::formatted ("BALANCE: a lead's doubles sit 12 dB under it (lead %+.1f, doubles %+.1f)", rd.tracks[4].faderDb, rd.tracks[5].faderDb));
+            }
             // the same mix with the band 6 dB louder in the choruses: the vocal is buried there and comes up
             auto ch = ok; auto chMix = okMix;
             for (int i = 0; i < 4; ++i)
