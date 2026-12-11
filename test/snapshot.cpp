@@ -487,6 +487,23 @@ int main (int argc, char** argv)
             bool none = true; for (auto& tp : rok.tracks) none = none && std::abs (tp.trimDb) < 0.01f;
             juce::String moved; for (auto& tp : rok.tracks) if (std::abs (tp.trimDb) >= 0.01f) moved << tp.name << " " << juce::String (tp.trimDb, 1) << " ";
             check (none, "BALANCE: a mix already in balance gets no level moves " + moved);
+            // a lead with two doubles at its own level, singing along 70 % of the time: the doubles go
+            // 12 dB under the main lead, and the vocal is judged on the main lead alone
+            {
+                auto dbl = ok; auto dMix = okMix;
+                for (int d = 0; d < 2; ++d)
+                {
+                    mst::TrackInfo x = ok[4];
+                    x.id = "dbl" + juce::String (d); x.name = "Lead Double " + juce::String (d + 1);
+                    for (int k = 0; k < T; ++k) { if (k < T * 3 / 10) x.series[(size_t) k] = 0.0f; dMix[(size_t) k] += x.series[(size_t) k]; }
+                    dbl.push_back (x);
+                }
+                const auto rd = mst::planTracks (mix, rock, dbl, dMix, {}, {}, true, true);
+                const float gap = rd.tracks[5].faderDb - rd.tracks[4].faderDb;
+                check (std::abs (gap + 12.0f) <= 1.0f && std::abs (rd.tracks[6].faderDb - rd.tracks[5].faderDb) < 0.01f
+                       && rd.tracks[5].why.joinIntoString (" ").contains ("a double of Lead Vocal"),
+                       juce::String::formatted ("BALANCE: a lead's doubles sit 12 dB under it (lead %+.1f, doubles %+.1f)", rd.tracks[4].faderDb, rd.tracks[5].faderDb));
+            }
             // the same mix with the band 6 dB louder in the choruses: the vocal is buried there and comes up
             auto ch = ok; auto chMix = okMix;
             for (int i = 0; i < 4; ++i)
@@ -1833,6 +1850,31 @@ int main (int argc, char** argv)
             check (measured, "Overlord: the new profile shows up in the report with its song measured");
             r = run ("genre", "Overlord Test");
             check ((bool) r.getProperty ("ok", false) && p.getGenreChoice() == "myOverlordTest", "Overlord: and can be picked by name right away");
+            // the reference song is removed: the profile keeps its measurements (the link stays)
+            song.deleteFile();
+            bool kept = false;
+            for (int i = 0; i < 45; ++i)
+            {
+                pump (100);
+                const auto r2 = run ({});
+                if (auto* a = r2.getProperty ("report", {}).getProperty ("my_profiles", {}).getArray())
+                    for (auto& f : *a) if (f.getProperty ("name", "").toString() == "Overlord Test") kept = (int) f.getProperty ("songs_measured", 0) == 1;
+                if (i > 36 && kept) break;
+            }
+            check (kept, "a profile keeps a linked song's measurements after the song's audio is removed");
+            // deleting the link itself takes the song out
+            mst::SongFolders::root().getChildFile ("Overlord Test").getChildFile ("Ref Song.wav").deleteFile();
+            bool gone = false;
+            for (int i = 0; i < 40 && ! gone; ++i)
+            {
+                pump (100);
+                const auto r2 = run ({});
+                gone = true;
+                if (auto* a = r2.getProperty ("report", {}).getProperty ("my_profiles", {}).getArray())
+                    for (auto& f : *a) if (f.getProperty ("name", "").toString() == "Overlord Test" && (int) f.getProperty ("songs_measured", 0) > 0) gone = false;
+            }
+            check (gone, "deleting the link in My Profiles takes the song out of the profile");
+            mst::SongFolders::root().getChildFile ("Overlord Test").deleteRecursively();
             r = run ("genre", "auto");
             refs.deleteRecursively();
         }

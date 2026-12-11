@@ -6,7 +6,9 @@
 //
 // Drop finished, mixed songs into a folder (one is enough). A background thread measures each song
 // once, with the same analyser The Master uses on your mix, and keeps the numbers in a hidden cache
-// file in that folder (.castle-danger-cache.json); no audio is copied. With one or two songs the
+// file in that folder (.castle-danger-cache.json); no audio is copied. Songs Overlord links in
+// (make-profile) keep their measurements after the original audio is removed, so a reference folder
+// can be emptied once the profile is made. With one or two songs the
 // allowed spread comes from the closest factory genre; with three or more, from how much your songs
 // really vary.
 #include <juce_audio_formats/juce_audio_formats.h>
@@ -156,6 +158,7 @@ private:
             {
                 if (threadShouldExit()) return;
                 if (f.getFileName().startsWith (".") || fm.findFormatForFileExtension (f.getFileExtension()) == nullptr) continue;
+                if (f.isSymbolicLink() && ! f.getLinkedTarget().existsAsFile()) continue;   // the song a link points to is gone: see below
                 const auto key = f.getRelativePathFrom (dir);
                 present.add (key);
                 const auto stamp = juce::String (f.getSize()) + ":" + juce::String (f.getLastModificationTime().toMilliseconds());
@@ -174,10 +177,25 @@ private:
                 if (threadShouldExit()) return;
                 auto* e = new juce::DynamicObject();
                 e->setProperty ("stamp", stamp);
+                if (f.isSymbolicLink()) e->setProperty ("linked", true);   // made by Overlord (make-profile): kept if the song is removed
                 if (ok) { e->setProperty ("features", fx.toVar()); feats.push_back (fx); }
                 else { e->setProperty ("error", err); ++info.failed; }
                 songsObj->setProperty (key, juce::var (e));
                 changed = true;
+            }
+            // a profile is its measurements: a song linked in by Overlord stays in the profile after the
+            // audio file it points to is removed (the link is still in the folder). Delete the link itself
+            // to take the song out. Songs you put in the folder yourself leave when you delete them.
+            for (auto& p : songsObj->getProperties())
+            {
+                const auto key = p.name.toString();
+                if (present.contains (key) || ! (bool) p.value.getProperty ("linked", false)) continue;
+                if (! dir.getChildFile (key).isSymbolicLink()) continue;
+                auto fx = Features::fromVar (p.value.getProperty ("features", {}));
+                if (! fx.valid) continue;
+                feats.push_back (fx);
+                present.add (key);
+                sig << key << "@kept,";
             }
             // forget songs that were removed
             juce::StringArray gone;
