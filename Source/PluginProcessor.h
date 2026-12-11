@@ -1,4 +1,5 @@
 #pragma once
+#include <set>
 #include <juce_audio_processors/juce_audio_processors.h>
 #include "Advisor.h"
 #include "Cure.h"
@@ -195,6 +196,10 @@ private:
 
     bool pluginMode = true;   // MY PLUGINS first; BUILT-IN FIXES is the alternative
     int chainStage = 0;
+    // BALANCE on the faders: Overlord (Claude) moves them and says so; until then the moves go on TRIM at APPLY
+    std::set<juce::String> fadersMoved;          // Servant ids whose fader Overlord set for this plan
+    double overlordSeenMs = -1.0e9;              // last message from Overlord
+    bool overlordHere() const { return juce::Time::getMillisecondCounterHiRes() - overlordSeenMs < 10.0 * 60.0 * 1000.0; }
     mst::ChainPlan chainPlan;
     std::vector<LogEntry> chainLog;
     std::map<juce::String, Peer> peers;

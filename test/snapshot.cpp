@@ -451,8 +451,51 @@ int main (int argc, char** argv)
         tr[2].sibP50 = -30; tr[2].sibP95 = -1; tr[2].sibPerMin = 40; tr[2].sibSeconds = 40; tr[2].sibHz = 5600;
         tr[0].sibP50 = -13; tr[0].sibP95 = -12; tr[0].sibPerMin = 2; tr[0].sibSeconds = 40;
         tr[3].sibP50 = -25; tr[3].sibP95 = 0; tr[3].sibPerMin = 120; tr[3].sibSeconds = 40;
-        auto res = mst::planTracks (mix, rock, tr, mixS);
+        auto res = mst::planTracks (mix, rock, tr, mixS, {}, {}, false);
         check (res.tracks.size() == 4, "a plan for every linked track");
+        // BALANCE: levels by role before any tone (this toy mix: loud guitar, quiet lead and snare)
+        {
+            const auto bal = mst::planTracks (mix, rock, tr, mixS);
+            bool whyAll = true;
+            for (auto& tp : bal.tracks)
+                if (std::abs (tp.trimDb) > 0.01f) { bool w = false; for (auto& x : tp.why) if (x.startsWith ("BALANCE") && x.contains ("Levels first")) w = true; whyAll = whyAll && w; }
+            check (bal.tracks[0].trimDb <= -1.5f && bal.tracks[2].trimDb >= 1.5f && bal.tracks[3].trimDb >= 1.5f && whyAll,
+                   juce::String::formatted ("BALANCE first: the loud guitar down (%+.1f), the lead (%+.1f) and snare (%+.1f) up, each with a reason",
+                                            bal.tracks[0].trimDb, bal.tracks[2].trimDb, bal.tracks[3].trimDb));
+            // with Overlord connected the same moves go on the faders (visible in the mixer), TRIM untouched
+            const auto fad = mst::planTracks (mix, rock, tr, mixS, {}, {}, true, true);
+            bool same = true;
+            for (size_t i = 0; i < fad.tracks.size(); ++i)
+                same = same && std::abs (fad.tracks[i].faderDb - bal.tracks[i].trimDb) < 0.01f && std::abs (fad.tracks[i].trimDb) < 0.01f;
+            mst::ChainPlan cpF; cpF.tracks = fad.tracks;
+            const auto backF = mst::ChainPlan::fromVar (cpF.toVar());
+            check (same && fad.tracks[0].summary().contains ("FADER -6.0") && fad.tracks[0].why[0].startsWith ("BALANCE (FADER)")
+                   && std::abs (backF.tracks[0].faderDb - fad.tracks[0].faderDb) < 0.01f,
+                   "BALANCE on the faders: with Overlord the moves go to the fader, not TRIM (" + fad.tracks[0].summary() + "), and survive save/load");
+            // a mix already in balance is left alone
+            std::vector<mst::TrackInfo> ok (5);
+            const char* r5[] = { "Kick", "Snare", "Bass", "Rhythm Guitar", "Lead Vocal" };
+            const double w5[] = { 0.12, 0.12, 0.14, 0.20, 0.26 };
+            std::vector<float> okMix (T, 0.0f);
+            for (int i = 0; i < 5; ++i)
+            {
+                ok[(size_t) i].id = "b" + juce::String (i); ok[(size_t) i].name = r5[i]; ok[(size_t) i].role = r5[i]; ok[(size_t) i].seconds = 40;
+                for (int b = 0; b < 10; ++b) ok[(size_t) i].bandPow[(size_t) b] = w5[i] / 10.0;
+                for (int k = 0; k < T; ++k) { const float v = (float) w5[i] * (1.0f + 0.1f * (float) std::sin (k * 0.3 + i)); ok[(size_t) i].series.push_back (v); okMix[(size_t) k] += v; }
+            }
+            const auto rok = mst::planTracks (mix, rock, ok, okMix);
+            bool none = true; for (auto& tp : rok.tracks) none = none && std::abs (tp.trimDb) < 0.01f;
+            juce::String moved; for (auto& tp : rok.tracks) if (std::abs (tp.trimDb) >= 0.01f) moved << tp.name << " " << juce::String (tp.trimDb, 1) << " ";
+            check (none, "BALANCE: a mix already in balance gets no level moves " + moved);
+            // the same mix with the band 6 dB louder in the choruses: the vocal is buried there and comes up
+            auto ch = ok; auto chMix = okMix;
+            for (int i = 0; i < 4; ++i)
+                for (int k = 0; k < T; ++k)
+                    if ((k / 50) % 2 == 1) { chMix[(size_t) k] += ch[(size_t) i].series[(size_t) k] * 3.0f; ch[(size_t) i].series[(size_t) k] *= 4.0f; }
+            const auto rch = mst::planTracks (mix, rock, ch, chMix);
+            check (rch.tracks[4].trimDb >= 1.5f && rch.tracks[4].why.joinIntoString (" ").contains ("loudest parts"),
+                   juce::String::formatted ("BALANCE: a vocal buried only in the loud choruses comes up (%+.1f dB)", rch.tracks[4].trimDb));
+        }
         bool noTrimNeeded = true;
         for (auto& t : res.tracks) if (! mst::isLeadVocal (t.role) && std::abs (t.trimDb) > 0.01f) noTrimNeeded = false;
         check (noTrimNeeded, "no track swamps this mix: no level TRIM on the instruments");
@@ -479,7 +522,7 @@ int main (int argc, char** argv)
                     dS[(size_t) k] += (float) (v * (i == 0 ? 2.5 : 1.0));
                 }
             }
-            const auto dr = mst::planTracks (dm, rock, dtr, dS);
+            const auto dr = mst::planTracks (dm, rock, dtr, dS, {}, {}, false);
             const auto& drums = dr.tracks[0];
             const auto& gtr = dr.tracks[1];
             check (drums.trimDb <= -1.0f && drums.trimDb >= -6.0f && drums.why.joinIntoString (" ").contains ("of the whole mix"),
@@ -508,16 +551,16 @@ int main (int argc, char** argv)
             {
                 const int b = gv->band;
                 bool why = false; for (auto& w : res.tracks[0].why) if (w.contains ("UNMASK") && w.contains ("lead vocal")) why = true;
-                const auto keyedFirst = mst::planTracks (mix, rock, tr, mixS, {}, { { "Rhythm Gtr", true } });   // the tone move alone
+                const auto keyedFirst = mst::planTracks (mix, rock, tr, mixS, {}, { { "Rhythm Gtr", true } }, false);   // the tone move alone
                 check (res.tracks[0].eq[(size_t) b] <= keyedFirst.tracks[0].eq[(size_t) b] - gv->staticDepth + 0.05f && why,
                        juce::String::formatted ("UNMASK without The Freak: the guitar's Servant makes a fixed pocket (%+.1f dB in %s), with the reason", res.tracks[0].eq[(size_t) b], mst::bandDefs()[(size_t) b].label));
                 check (res.tracks[2].eq[(size_t) b] >= 0.0f, juce::String::formatted ("UNMASK: the lead vocal keeps its own range (%+.1f dB)", res.tracks[2].eq[(size_t) b]));
                 // with The Freak on the guitar, hearing the vocal on its sidechain: no fixed pocket, The Freak does it while the vocal sings
-                const auto keyed = mst::planTracks (mix, rock, tr, mixS, {}, { { "Rhythm Gtr", true } });
+                const auto keyed = mst::planTracks (mix, rock, tr, mixS, {}, { { "Rhythm Gtr", true } }, false);
                 bool freakWhy = false; for (auto& w : keyed.tracks[0].why) if (w.contains ("The Freak on Rhythm Gtr cuts it")) freakWhy = true;
                 check (keyed.tracks[0].eq[(size_t) b] > res.tracks[0].eq[(size_t) b] + 0.4f && freakWhy,
                        juce::String::formatted ("UNMASK with a keyed Freak: no fixed pocket on the Servant (%+.1f dB, was %+.1f)", keyed.tracks[0].eq[(size_t) b], res.tracks[0].eq[(size_t) b]));
-                const auto deaf = mst::planTracks (mix, rock, tr, mixS, {}, { { "Rhythm Gtr", false } });
+                const auto deaf = mst::planTracks (mix, rock, tr, mixS, {}, { { "Rhythm Gtr", false } }, false);
                 check (deaf.tracks[0].eq[(size_t) b] == res.tracks[0].eq[(size_t) b], "UNMASK: a Freak that doesn't hear the vocal yet leaves the fixed pocket in place");
                 const auto fp = mst::planUnmaskFreak ("f1", "Rhythm Gtr", res.unmask, tr, true);
                 check (fp.params.at ("b1on") == 1.0f && fp.params.at ("b1k") == 1.0f && fp.params.at ("b1g") == 0.0f && fp.params.at ("b1d") <= -2.0f
@@ -545,7 +588,7 @@ int main (int argc, char** argv)
                 soloMix[(size_t) k] += s1.series[(size_t) k];
             }
             solo.push_back (s1);
-            const auto rs = mst::planTracks (mix, rock, solo, soloMix);
+            const auto rs = mst::planTracks (mix, rock, solo, soloMix, {}, {}, false);
             bool soloHides = false; for (auto& u : rs.unmask) if (u.loser == 4 && u.owner == mst::Owner::leadVocal) soloHides = true;
             check (! soloHides, "UNMASK: a guitar solo between the vocal lines doesn't have to make room for the vocal");
         }
@@ -555,7 +598,7 @@ int main (int argc, char** argv)
             for (auto& v : quiet[2].series) v *= 0.25f;
             std::vector<float> qMix (mixS);
             for (size_t k = 0; k < qMix.size(); ++k) qMix[k] -= 0.75f * tr[2].series[k] * (float) fader[2];
-            const auto rq = mst::planTracks (mix, rock, quiet, qMix);
+            const auto rq = mst::planTracks (mix, rock, quiet, qMix, {}, {}, false);
             check (rq.tracks[2].trimDb > 0.5f, juce::String::formatted ("the buried lead gets turned up (TRIM %+.1f dB)", rq.tracks[2].trimDb));
             check (std::abs (res.tracks[2].trimDb) < 0.01f, juce::String::formatted ("a lead with a fair share of the mids is left alone (TRIM %+.1f dB)", res.tracks[2].trimDb));
         }
@@ -578,8 +621,8 @@ int main (int argc, char** argv)
         {
             auto dark = mix; dark.band[8] -= 10.0f; dark.band[9] -= 12.0f;
             auto lp = tr; lp[0].lpf = 10700.0f;
-            const auto open = mst::planTracks (dark, rock, tr, mixS);
-            const auto shut = mst::planTracks (dark, rock, lp, mixS);
+            const auto open = mst::planTracks (dark, rock, tr, mixS, {}, {}, false);
+            const auto shut = mst::planTracks (dark, rock, lp, mixS, {}, {}, false);
             check (open.tracks[0].eq[8] > 0.5f, juce::String::formatted ("a dark mix: an open guitar takes some sheen (%+.1f dB)", open.tracks[0].eq[8]));
             check (shut.tracks[0].eq[8] == 0.0f && shut.tracks[0].eq[9] == 0.0f && shut.tracks[0].eq[6] >= 0.0f,
                    juce::String::formatted ("a guitar low-passed at 10.7 kHz gets no sheen or air boost (%+.1f, %+.1f dB)", shut.tracks[0].eq[8], shut.tracks[0].eq[9]));
@@ -592,7 +635,7 @@ int main (int argc, char** argv)
             for (auto& v : bv.bandPow) v *= 0.8;   // almost as present as the lead
             for (auto& v : bv.series) v *= 0.8f;
             withBv.push_back (bv);
-            const auto rb = mst::planTracks (mix, rock, withBv, {});
+            const auto rb = mst::planTracks (mix, rock, withBv, {}, {}, {}, false);
             const auto& b = rb.tracks.back();
             bool why = false; for (auto& w : b.why) if (w.startsWith ("TRIM") && w.contains ("under the lead")) why = true;
             check (b.role == "Backing Vocals" && b.trimDb <= rb.tracks[2].trimDb - 2.0f && why,
@@ -607,7 +650,7 @@ int main (int argc, char** argv)
                 for (auto& v : s.series) v *= 0.157f;
                 stack.push_back (s);
             }
-            const auto rs = mst::planTracks (mix, rock, stack, {});
+            const auto rs = mst::planTracks (mix, rock, stack, {}, {}, {}, false);
             const float lt = rs.tracks[2].trimDb, bt = rs.tracks.back().trimDb;
             check (lt <= 3.0f && bt >= -4.0f && lt - bt >= 3.0f && lt - bt <= 6.5f,
                    juce::String::formatted ("a big stack of backing vocals ends up a little under the lead (lead %+.1f, each backing %+.1f dB)", lt, bt));
@@ -728,7 +771,7 @@ int main (int argc, char** argv)
             {   // a lead GUITAR is never trimmed with the vocals, and vocals keep their words: tone cuts in 500 Hz - 4 kHz stay small
                 auto lg = stack; mst::TrackInfo g = tr[0]; g.id = "lg"; g.name = "Lead Gtr"; g.role = "Lead Guitar"; lg.push_back (g);
                 auto hot = mix; hot.band[5] += 6.0f; hot.band[6] += 6.0f;
-                const auto rl = mst::planTracks (hot, rock, lg, {});
+                const auto rl = mst::planTracks (hot, rock, lg, {}, {}, {}, false);
                 float leadCut = 0, backCut = 0; bool gtrTrim = false;
                 for (auto& t : rl.tracks)
                 {
@@ -766,18 +809,18 @@ int main (int argc, char** argv)
         auto peakyMix = mix; peakyMix.plr = rock.stat (mst::fPlr).mean + 2.0f * rock.stat (mst::fPlr).sd;
         auto boomMix = mix; for (int b = 0; b < 3; ++b) boomMix.band[(size_t) b] = rock.stat (mst::fBand0 + b).mean + 2.0f * rock.stat (mst::fBand0 + b).sd;
         boomMix.plr = rock.stat (mst::fPlr).mean;
-        const auto rf = mst::planTracks (flatMix, rock, withKick, {});
+        const auto rf = mst::planTracks (flatMix, rock, withKick, {}, {}, {}, false);
         check (rf.tracks[3].transOn && rf.tracks[3].transAtk >= 15.0f && rf.tracks[4].transAtk >= 15.0f && rf.tracks[3].params.at ("transOn") == 1.0f
                && rf.tracks[3].summary().contains ("ATTACK +"),
                juce::String::formatted ("flat mix: snare and kick get more attack (%+.0f%%, %+.0f%%)", rf.tracks[3].transAtk, rf.tracks[4].transAtk));
         check (! rf.tracks[0].transOn && ! rf.tracks[1].transOn && ! rf.tracks[2].transOn && rf.tracks[2].params.at ("transOn") == 0.0f, "flat mix: guitar, bass and lead left alone");
-        const auto rp = mst::planTracks (peakyMix, rock, withKick, {});
+        const auto rp = mst::planTracks (peakyMix, rock, withKick, {}, {}, {}, false);
         check (rp.tracks[0].transAtk == -20.0f && rp.tracks[3].transAtk <= 0.0f && rp.tracks[4].transAtk == 0.0f,
                juce::String::formatted ("peaky mix: spiky picking softened (%+.0f%%), no boosts (snare %+.0f%%)", rp.tracks[0].transAtk, rp.tracks[3].transAtk));
         auto hardSnare = withKick; hardSnare[3].transP95 = 18;
-        const auto rh = mst::planTracks (flatMix, rock, hardSnare, {});
+        const auto rh = mst::planTracks (flatMix, rock, hardSnare, {}, {}, {}, false);
         check (rh.tracks[3].transAtk == 0.0f, "a snare whose hits are already hard gets no more attack");
-        const auto rb = mst::planTracks (boomMix, rock, withKick, {});
+        const auto rb = mst::planTracks (boomMix, rock, withKick, {}, {}, {}, false);
         bool susWhy = false; for (auto& w : rb.tracks[4].why) if (w.startsWith ("SUSTAIN") && w.contains ("crowded")) susWhy = true;
         check (rb.tracks[4].transSus == -30.0f && susWhy && rb.tracks[4].params.at ("transSus") == -30.0f, "crowded low end: the kick's boom is shortened (SUSTAIN -30%), with the reason");
         const auto rt = mst::ChainPlan::fromVar ([&] { mst::ChainPlan c; c.valid = true; c.tracks = rb.tracks; return c.toVar(); }());
@@ -891,6 +934,18 @@ int main (int argc, char** argv)
             check (dl->params.at ("ceiling") == 0.0f && dh->params.at ("ceiling") == 1.0f && dh->params.at ("outputDb") < dl->params.at ("outputDb")
                    && hi.masterFix.ceilingDb == -6.0f && hi.headroom,
                    juce::String::formatted ("OUTPUT -6 dB plan: Dominatrix CEILING -6, OUTPUT %.1f (peaks to -6.3) instead of %.1f; safety limiter -6", dh->params.at ("outputDb"), dl->params.at ("outputDb")));
+            // a quiet mix in -6 dB mode: OUTPUT is never a boost (it would only clip the drums on the -6 dB ceiling)
+            auto quiet = harsh; quiet.truePeak = -14.0f; quiet.samplePeak = -14.0f; quiet.lufs -= 10.0f;
+            const auto qh = mst::planChain (quiet, rockG, true);
+            check (qh.step ("dominatrix")->params.at ("outputDb") <= 0.0f,
+                   juce::String::formatted ("OUTPUT -6 dB: Dominatrix is never turned up into the ceiling (OUTPUT %+.1f dB on a quiet mix)", qh.step ("dominatrix")->params.at ("outputDb")));
+            auto spiky = harsh; spiky.plr = rockG.stat (mst::fPlr).mean + 9.0f;
+            const auto sp = mst::planChain (spiky, rockG, true);
+            const auto* cs = sp.step ("chopshop");
+            check (cs != nullptr && cs->params.at ("ceilingDb") >= spiky.samplePeak - 3.05f,
+                   juce::String::formatted ("Cutthroat never shaves more than 3 dB (ceiling %.1f under a %.1f dBFS peak)", cs != nullptr ? cs->params.at ("ceilingDb") : 0.0f, spiky.samplePeak));
+            auto narrow = harsh; narrow.width = rockG.stat (mst::fWidth).mean - 12.0f;
+            check (mst::planChain (narrow, rockG, true).step ("dominatrix")->params.at ("width") <= 130.0f, "Dominatrix WIDTH stays at 130 % or under");
             const auto quietMix = mst::advise (harsh, rockG, true);
             bool loudFix = false; for (auto& it : quietMix.items) if (it.title.contains ("QUIETER")) loudFix = true;
             check (! loudFix && mst::advise (harsh, rockG, true).score >= mst::advise (harsh, rockG, false).score, "OUTPUT -6 dB: the report doesn't mark a mix down for being quieter than a finished record");
@@ -1734,6 +1789,10 @@ int main (int argc, char** argv)
         r = run ("listen", "off");
         check (! p.isListening(), "Overlord: LISTEN off");
         run ("listen", "on");
+        r = run ("faders-done");
+        check (! (bool) r.getProperty ("ok", true) && r.getProperty ("error", "").toString().contains ("PRESCRIBE first"),
+               "Overlord: faders-done before a prescription is refused");
+        check (r.getProperty ("report", {}).isObject(), "Overlord: every answer carries the report");
         r = run ("summon");
         check (! (bool) r.getProperty ("ok", true) && r.getProperty ("error", "").toString().contains ("Unknown"), "Overlord: unknown commands are refused");
         // a profile from songs anywhere: The Master links them into My Profiles and measures them
