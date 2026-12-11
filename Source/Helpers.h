@@ -418,7 +418,9 @@ inline TrackPlan planLowBlow (const HelperInfo& h, const LowClash& clash, const 
     p.why.add ("DEPTH -" + juce::String (juce::roundToInt (depth)) + " dB: " + depthWhy + ".");
     p.why.add ("CROSSOVER " + juce::String (juce::roundToInt (xo)) + " Hz (LOWS ONLY): " + xoWhy + ".");
     p.why.add ("RELEASE " + juce::String (juce::roundToInt (release)) + " ms, HOLD " + juce::String (juce::roundToInt (hold)) + " ms: " + relWhy + ".");
-    const bool side = (bool) h.extra.getProperty ("sidechain", false);
+    // Low Blow's "sidechain" means a kick arrived in the last 3 s: false whenever the song is stopped.
+    // What matters is whether the kick reaches it at all, so a few seconds of kick heard counts too.
+    const bool side = (bool) h.extra.getProperty ("sidechain", false) || (double) h.extra.getProperty ("kickSeconds", 0.0) >= 5.0;
     if (! side)
         p.why.add ("Low Blow hears no kick on its sidechain yet. Send the kick track to Low Blow's sidechain input (in Studio Pro: the sidechain button in Low Blow's window). Until then it leaves the bass alone.");
     p.note = "DEPTH -" + juce::String (juce::roundToInt (depth)) + " dB  //  " + juce::String (juce::roundToInt (xo)) + " Hz  //  REL " + juce::String (juce::roundToInt (release)) + " ms"
