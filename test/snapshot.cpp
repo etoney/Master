@@ -897,6 +897,10 @@ int main (int argc, char** argv)
         mst::HelperInfo noSide = lb; noSide.extra = ex ({ { "sidechain", false } });
         const auto pn = mst::planLowBlow (noSide, c1, byId ("rock"));
         check (pn.note.contains ("NO KICK ON SIDECHAIN") && pn.why.joinIntoString (" ").contains ("sidechain"), "no kick on the sidechain: says how to route it");
+        mst::HelperInfo stopped = lb; stopped.extra = ex ({ { "sidechain", false }, { "kickSeconds", 180.0 } });   // song stopped, kick heard all song
+        const auto ps = mst::planLowBlow (stopped, c1, byId ("rock"));
+        check (! ps.note.contains ("NO KICK") && ! ps.why.joinIntoString (" ").contains ("hears no kick"),
+               "kick routed but the song is stopped right now: no false 'NO KICK ON SIDECHAIN'");
         check (mst::plugDisplayName ("lowblow") == "Low Blow" && MasterProcessor::isTrackKind ("lowblow"), "Low Blow counts as a track plugin");
     }
 

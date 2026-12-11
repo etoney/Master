@@ -1294,7 +1294,7 @@ bool MasterProcessor::chainOutdated() const
         if (t.note == "NOT ENOUGH HEARD YET" && heard) return true;
         if (t.note == "NOT HEARD YET" && heard && (double) x.getProperty ("songPeakDb", -100.0) > -90.0) return true;
         // Low Blow was planned before the kick reached its sidechain, and now it hears it: plan it properly
-        if (t.kind == "lowblow" && t.note.contains ("NO KICK ON SIDECHAIN") && (bool) x.getProperty ("sidechain", false)
+        if (t.kind == "lowblow" && t.note.contains ("NO KICK ON SIDECHAIN")
             && (double) x.getProperty ("kickSeconds", 0.0) >= 5.0) return true;
         // a Freak planned before the vocal reached its sidechain, and now it hears it
         if (t.kind == "freak" && t.note.contains ("NO VOCAL ON SIDECHAIN") && (double) x.getProperty ("keySeconds", 0.0) >= 5.0) return true;
