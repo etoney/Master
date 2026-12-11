@@ -1,5 +1,9 @@
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+
+#ifndef JucePlugin_VersionString
+ #define JucePlugin_VersionString "dev"
+#endif
 #include "BinaryData.h"
 #include <set>
 
@@ -435,6 +439,7 @@ void MasterProcessor::onLinkMessage (const juce::var& m)
     const auto from = m.getProperty ("from", "").toString();
     const auto kind = m.getProperty ("kind", "").toString();
     if (kind == "master") return;
+    if (kind == "overlord") { onOverlordMessage (m, from); return; }   // Claude via Overlord: never a plugin in the chain
     if (type == "bye") { peers.erase (from); peerHist.erase (from); ++linkVersion; return; }
     if (type == "status" || type == "applied")
     {
@@ -1345,4 +1350,270 @@ void MasterProcessor::requestPrescribe (std::function<void (const juce::String&)
         if (cb) cb (err);
     };
     finishTimer.startTimer (50);
+}
+
+//==============================================================================
+// Overlord: the report as data, and the main steps run exactly as the buttons run them
+juce::String MasterProcessor::nextStepName() const
+{
+    if (chainStage == 0)
+    {
+        bool fromSaved = false;
+        const auto heard = getDisplayFeatures (fromSaved);
+        return heard.valid && heard.seconds >= 20.0 ? "PRESCRIBE" : "PLAY YOUR SONG";
+    }
+    if (chainOutdated()) return "UPDATE";
+    return chainStage == 1 ? "APPLY" : "REFINE";
+}
+
+static juce::var mapToVar (const std::map<juce::String, float>& m)
+{
+    auto* o = new juce::DynamicObject();
+    for (auto& [k, v] : m) o->setProperty (k, (double) v);
+    return juce::var (o);
+}
+
+static juce::var stringsToVar (const juce::StringArray& a)
+{
+    juce::Array<juce::var> out;
+    for (auto& x : a) out.add (x);
+    return out;
+}
+
+static juce::var reportToVar (const mst::Report& r)
+{
+    auto* o = new juce::DynamicObject();
+    o->setProperty ("compared_with", r.genreName);
+    o->setProperty ("ready", r.ready);
+    if (r.ready) o->setProperty ("score", r.score);
+    juce::Array<juce::var> items;
+    for (auto& it : r.items)
+    {
+        auto* i = new juce::DynamicObject();
+        i->setProperty ("type", it.sev == mst::Sev::fix ? "FIX" : it.sev == mst::Sev::check ? "CHECK" : it.sev == mst::Sev::good ? "GOOD" : "NOTE");
+        i->setProperty ("area", it.area);
+        i->setProperty ("title", it.title);
+        i->setProperty ("text", it.body);
+        if (it.plugin.isNotEmpty()) { i->setProperty ("plugin", it.plugin); i->setProperty ("tip", it.tip); }
+        items.add (juce::var (i));
+    }
+    o->setProperty ("items", items);
+    return juce::var (o);
+}
+
+juce::var MasterProcessor::linkReport() const
+{
+    auto* o = new juce::DynamicObject();
+    o->setProperty ("plugin", "The Master");
+    o->setProperty ("version", JucePlugin_VersionString);
+    o->setProperty ("stage", chainStage == 0 ? "not prescribed" : chainStage == 1 ? "prescribed" : "applied");
+    o->setProperty ("next_step", nextStepName());
+    o->setProperty ("update_pending", chainOutdated());
+    o->setProperty ("waiting_for_servants", isWaitingForServants());
+    o->setProperty ("listening", isListening());
+    o->setProperty ("output", headroomMode() ? "-6 dB (headroom for a separate mastering step)" : "-1 dB (finished master)");
+    o->setProperty ("genre_choice", genreChoice);
+
+    bool fromSaved = false;
+    const auto heard = getDisplayFeatures (fromSaved);
+    const auto after = getAfterFeatures();
+    const auto target = resolveTarget (heard);
+    const auto& genres = library.genres();
+    {
+        juce::Array<juce::var> list, closest;
+        for (auto& g : genres)
+        {
+            auto* gi = new juce::DynamicObject();
+            gi->setProperty ("id", g.id); gi->setProperty ("name", g.name); gi->setProperty ("mine", library.isCustom (g.id));
+            list.add (juce::var (gi));
+        }
+        for (auto& gg : target.guesses)
+            if (gg.index >= 0 && gg.index < (int) genres.size())
+            {
+                auto* gi = new juce::DynamicObject();
+                gi->setProperty ("name", genres[(size_t) gg.index].name);
+                gi->setProperty ("probability", (double) gg.probability);
+                closest.add (juce::var (gi));
+            }
+        o->setProperty ("genres", list);
+        o->setProperty ("sounds_like", closest);
+    }
+    o->setProperty ("heard", heard.toVar());
+    o->setProperty ("heard_from_saved_project", fromSaved);
+    if (target.index >= 0 && target.index < (int) genres.size())
+    {
+        const auto& gp = genres[(size_t) target.index];
+        o->setProperty ("compared_with", gp.name);
+        o->setProperty ("compared_with_auto", target.automatic);
+        o->setProperty ("report", reportToVar (mst::advise (heard, gp, headroomMode())));
+        if (chainStage >= 1 && after.valid)
+        {
+            o->setProperty ("report_after", reportToVar (mst::advise (after, gp, headroomMode())));
+            o->setProperty ("heard_after", after.toVar());
+        }
+    }
+
+    const auto& cp = chainPlan;
+    if (cp.valid)
+    {
+        auto* p = new juce::DynamicObject();
+        p->setProperty ("aimed_at", cp.genreName);
+        p->setProperty ("seconds", cp.seconds);
+        p->setProperty ("made_from", cp.before.toVar());
+        juce::Array<juce::var> steps, changes, tracks, adds;
+        for (auto& st : cp.steps)
+        {
+            auto* x = new juce::DynamicObject();
+            x->setProperty ("plugin", st.name); x->setProperty ("kind", st.kind); x->setProperty ("role", st.role);
+            x->setProperty ("settings", mapToVar (st.params));
+            steps.add (juce::var (x));
+        }
+        for (auto& c : cp.changes)
+        {
+            auto* x = new juce::DynamicObject();
+            x->setProperty ("plugin", mst::plugDisplayName (c.plugin)); x->setProperty ("control", c.label);
+            x->setProperty ("to", (double) c.to); x->setProperty ("unit", c.unit); x->setProperty ("why", c.why);
+            if (c.hasFrom) x->setProperty ("from", (double) c.from);
+            changes.add (juce::var (x));
+        }
+        for (auto& t : cp.tracks)
+        {
+            auto* x = new juce::DynamicObject();
+            x->setProperty ("plugin", mst::plugDisplayName (t.kind)); x->setProperty ("track", t.name); x->setProperty ("role", t.role);
+            if (t.share >= 0) x->setProperty ("share_of_mix", (double) t.share);
+            x->setProperty ("summary", t.summary());
+            x->setProperty ("settings", mapToVar (t.params));
+            x->setProperty ("why", stringsToVar (t.why));
+            tracks.add (juce::var (x));
+        }
+        for (auto& a : cp.adds)
+        {
+            auto* x = new juce::DynamicObject();
+            x->setProperty ("plugin", mst::plugDisplayName (a.kind));
+            x->setProperty ("track", a.track.isNotEmpty() ? a.track : juce::String ("guitar + bass tracks"));
+            x->setProperty ("why", a.why);
+            adds.add (juce::var (x));
+        }
+        p->setProperty ("master_bus", steps);
+        p->setProperty ("changes", changes);
+        p->setProperty ("tracks", tracks);
+        p->setProperty ("asked_to_add", adds);
+        p->setProperty ("notes", stringsToVar (cp.onTracks));
+        p->setProperty ("cant_fix", stringsToVar (cp.cantFix));
+        o->setProperty ("prescription", juce::var (p));
+    }
+
+    juce::Array<juce::var> bus, trk, log;
+    for (auto& st : chainStatus())
+    {
+        auto* x = new juce::DynamicObject();
+        x->setProperty ("plugin", st.name); x->setProperty ("linked", st.linked);
+        x->setProperty ("position", st.position); x->setProperty ("order_ok", st.orderOk); x->setProperty ("rebel", st.rebel);
+        bus.add (juce::var (x));
+    }
+    for (auto& t : trackStatus())
+    {
+        auto* x = new juce::DynamicObject();
+        x->setProperty ("track", t.name); x->setProperty ("plugin", mst::plugDisplayName (t.kind)); x->setProperty ("role", t.role);
+        x->setProperty ("linked", t.linked); x->setProperty ("planned", t.planned); x->setProperty ("summary", t.summary);
+        trk.add (juce::var (x));
+    }
+    for (auto& e : chainLog)
+    {
+        auto* x = new juce::DynamicObject();
+        x->setProperty ("plugin", e.plugin); x->setProperty ("title", e.title); x->setProperty ("detail", e.detail);
+        x->setProperty ("confirmed", e.confirmed);
+        log.add (juce::var (x));
+    }
+    o->setProperty ("master_bus_status", bus);
+    o->setProperty ("order_known", chainOrderKnown());
+    o->setProperty ("your_tracks", trk);
+    o->setProperty ("what_i_changed", log);
+    return juce::var (o);
+}
+
+void MasterProcessor::onOverlordMessage (const juce::var& m, const juce::String& from)
+{
+    const auto type = m.getProperty ("type", "").toString();
+    if (from.isEmpty()) return;
+    if (type == "master-query")
+    {
+        auto r = cdlink::Endpoint::makeMessage ("master-report");
+        r->setProperty ("report", linkReport());
+        link->send (r, from);
+        return;
+    }
+    if (type != "master-command") return;
+
+    const auto cmd = m.getProperty ("command", "").toString();
+    const auto value = m.getProperty ("value", "").toString();
+    // reply once the step has finished (PRESCRIBE and UPDATE wait for the Servants first)
+    auto finish = [this, from, cmd] (const juce::String& error)
+    {
+        ++remoteVersion; ++linkVersion;
+        auto r = cdlink::Endpoint::makeMessage ("master-result");
+        r->setProperty ("command", cmd);
+        r->setProperty ("ok", error.isEmpty());
+        if (error.isNotEmpty()) r->setProperty ("error", error);
+        r->setProperty ("report", linkReport());
+        link->send (r, from);
+    };
+
+    if (cmd == "prescribe")
+    {
+        if (chainStage != 0) { finish ("There's already a prescription. Next step: " + nextStepName() + " (or start over)."); return; }
+        if (isWaitingForServants()) { finish ("Already prescribing: waiting for the Servants to finish."); return; }
+        if (nextStepName() == "PLAY YOUR SONG")
+        {
+            finish ("Play the song first: The Master needs at least 20 seconds of it (the whole song is best), with The Servant on every track listening along.");
+            return;
+        }
+        requestPrescribe (finish);
+    }
+    else if (cmd == "update")
+    {
+        if (! chainOutdated()) { finish ("Nothing to update: no plugins were added or removed on your tracks since the prescription."); return; }
+        if (isWaitingForServants()) { finish ("Busy: waiting for the Servants to finish."); return; }
+        requestUpdate (finish);
+    }
+    else if (cmd == "apply")
+    {
+        if (chainStage == 0) { finish ("Nothing to apply yet: PRESCRIBE first."); return; }
+        if (chainOutdated()) { finish ("Plugins were added or removed on your tracks since the prescription: run UPDATE first."); return; }
+        if (chainStage >= 2) { finish ("Already applied. Play the song again, then REFINE."); return; }
+        finish (applyChain());
+    }
+    else if (cmd == "refine")
+    {
+        if (chainStage < 2) { finish ("REFINE comes after APPLY and a play-through."); return; }
+        finish (refineChain());
+    }
+    else if (cmd == "measure-again") { resetAnalysis(); finish ({}); }
+    else if (cmd == "start-over") { startOver(); finish ({}); }
+    else if (cmd == "genre")
+    {
+        juce::String id;
+        if (value.equalsIgnoreCase ("auto")) id = "auto";
+        else
+            for (auto& g : library.genres())
+                if (g.id.equalsIgnoreCase (value) || g.name.equalsIgnoreCase (value)) { id = g.id; break; }
+        if (id.isEmpty()) { finish ("No genre or profile called '" + value + "'. See the genres list in the report."); return; }
+        setGenreChoice (id);
+        finish ({});
+    }
+    else if (cmd == "output" || cmd == "listen")
+    {
+        const bool on = value == "1" || value.equalsIgnoreCase ("on") || value.equalsIgnoreCase ("true");
+        const float v = cmd == "listen" ? (on ? 1.0f : 0.0f) : (value.startsWith ("-1") ? 1.0f : 0.0f);   // headroom choice: 0 = -6 dB, 1 = -1 dB
+        if (cmd == "output" && ! (value.startsWith ("-1") || value.startsWith ("-6"))) { finish ("OUTPUT is -6 or -1 (dB)."); return; }
+        if (auto* p = apvts.getParameter (cmd == "listen" ? "listen" : "headroom"))
+        {
+            p->beginChangeGesture();
+            p->setValueNotifyingHost (p->convertTo0to1 (v));
+            p->endChangeGesture();
+        }
+        if (cmd == "output") outputTargetChanged();
+        finish ({});
+    }
+    else finish ("Unknown command '" + cmd + "'.");
 }
