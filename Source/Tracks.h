@@ -5,8 +5,10 @@
 //   1. Every linked Servant reports what its track sends to the mix, in The Master's 10 bands,
 //      plus a level fingerprint (100 ms steps). The Master finds each track's real gain into the
 //      mix (faders, buses, sends) by fitting the tracks' fingerprints to its own input.
-//   1b. Level before tone: when one track swamps the mix, a TRIM on it comes first, so the other
-//      tracks' ranges come up without EQ boosts everywhere else.
+//   1a. BALANCE: a static balance by role before any tone (lead vocal on top, kick and snare through,
+//      bass and rhythm guitars under them), measured where each group plays. TRIMs on the Servants.
+//   1b. Level before tone (only when BALANCE had nothing to say): when one track swamps the mix, a
+//      TRIM on it comes first, so the other tracks' ranges come up without EQ boosts everywhere else.
 //   2. Tone: where the mix misses the genre in a band, the correction is shared out among the
 //      tracks that actually make that band, biggest contributor moves most. ROLES steer it:
 //      kick and bass keep the low end, the lead keeps its presence.
@@ -190,7 +192,8 @@ struct TracksResult
 };
 
 inline TracksResult planTracks (const Features& mix, const GenreProfile& g, std::vector<TrackInfo> tracks, const std::vector<float>& mixSeries,
-                                const std::set<juce::String>& riddenByFlatliner = {}, const std::vector<KeyedFreak>& freaks = {})
+                                const std::set<juce::String>& riddenByFlatliner = {}, const std::vector<KeyedFreak>& freaks = {},
+                                bool balance = true)
 {
     TracksResult res;
     if (tracks.empty() || ! mix.valid) return res;
@@ -226,7 +229,171 @@ inline TracksResult planTracks (const Features& mix, const GenreProfile& g, std:
         plans[i].share = all > 0 ? (float) (mine / all) : 0.0f;
     }
 
+    const auto totBefore = tot; const double allBefore = all;
+    // 1a) BALANCE: the faders before any tone. Every track's level against the others, by role, the way a
+    //     mix engineer sets a static balance first: the lead vocal on top, kick and snare punching through,
+    //     bass and rhythm guitars under them, the rest of the kit, backing vocals and keys behind. Measured
+    //     where each group actually plays (100 ms steps); the lead vocal where the band is loudest while it
+    //     sings, so a vocal buried only in the loud choruses counts,
+    //     and a solo that plays alone isn't judged against the whole band. Moves are TRIMs on the Servants;
+    //     everything after this (tone, unmasking, compression) is planned from the balanced mix.
+    bool balanced = false;
+    {
+        enum { gKick, gSnare, gKit, gBass, gRhythm, gLeadGtr, gLeadVox, gBackVox, gKeys, gOther, gN };
+        static const char* gName[gN] = { "the kick", "the snare", "the rest of the kit", "the bass", "the rhythm guitars", "the lead guitar",
+                                         "the lead vocal", "the backing vocals", "the keys", "this track" };
+        // how much of the mix each group should make when everything plays at once (power, rock/metal):
+        // the vocal on top, kick + snare as loud as the guitars together, the bass just under them
+        static const double weight[gN] = { 0.12, 0.12, 0.08, 0.14, 0.20, 0.20, 0.26, 0.06, 0.04, 0.03 };
+        auto groupOf = [] (const juce::String& r) -> int
+        {
+            if (isLeadVocal (r)) return gLeadVox;
+            if (roleIs (r, { "Backing" })) return gBackVox;
+            if (roleIs (r, { "Kick" })) return gKick;
+            if (roleIs (r, { "Snare" })) return gSnare;
+            if (roleIs (r, { "Drums", "Toms", "Overheads", "Room", "Hi-Hat", "Hat", "Cymbal", "Percussion" })) return gKit;
+            if (roleIs (r, { "Bass" })) return gBass;
+            if (roleIs (r, { "Rhythm" })) return gRhythm;
+            if (roleIs (r, { "Lead Guitar", "Lead GTR", "Solo" })) return gLeadGtr;
+            if (roleIs (r, { "Keys", "Pads", "Synth", "Piano", "Organ" })) return gKeys;
+            return gOther;
+        };
+        size_t T = 0;
+        bool ok = balance && n >= 2;
+        for (size_t i = 0; i < n && ok; ++i) { ok = tracks[i].series.size() >= 30 && (T == 0 || tracks[i].series.size() == T); T = tracks[i].series.size(); }
+        if (ok)
+        {
+            std::vector<int> grp (n);
+            std::array<std::vector<double>, gN> gp;                     // each group's power into the mix, per step
+            for (auto& v : gp) v.assign (T, 0.0);
+            std::array<int, gN> members {};
+            for (size_t i = 0; i < n; ++i)
+            {
+                grp[i] = groupOf (plans[i].role);
+                ++members[(size_t) grp[i]];
+                for (size_t k = 0; k < T; ++k) gp[(size_t) grp[i]][k] += gains[i] * (double) tracks[i].series[k];
+            }
+            // where a group plays: within 20 dB of its own loud parts
+            std::array<std::vector<char>, gN> on;
+            std::array<int, gN> onCount {};
+            for (int gI = 0; gI < gN; ++gI)
+            {
+                on[(size_t) gI].assign (T, 0);
+                if (members[(size_t) gI] == 0) continue;
+                auto sorted = gp[(size_t) gI];
+                std::sort (sorted.begin(), sorted.end());
+                const double loud = sorted[(size_t) (0.95 * (double) (T - 1))];
+                if (loud <= 0) continue;
+                for (size_t k = 0; k < T; ++k) if (gp[(size_t) gI][k] >= loud * 0.01) { on[(size_t) gI][k] = 1; ++onCount[(size_t) gI]; }
+            }
+            std::array<double, gN> trim {};                              // dB, per group
+            std::array<double, gN> err {};
+            auto measure = [&]
+            {
+                // per step: the share each playing group should have (its weight among the groups playing)
+                // against the share it has. The lead vocal is judged on its weakest quarter (buried in
+                // places = buried), everything else on its typical (median) step.
+                for (int gI = 0; gI < gN; ++gI)
+                {
+                    err[(size_t) gI] = 0;
+                    if (onCount[(size_t) gI] < 30) continue;
+                    std::vector<double> d;
+                    d.reserve ((size_t) onCount[(size_t) gI]);
+                    // the lead vocal is judged where the band is loudest while it sings (the choruses, where a
+                    // vocal gets buried), not on its own quiet words (Flatliner and the compressor ride those)
+                    double bandLoud = 0;
+                    if (gI == gLeadVox)
+                    {
+                        std::vector<double> band;
+                        for (size_t k = 0; k < T; ++k)
+                            if (on[(size_t) gI][k])
+                            {
+                                double o = 0;
+                                for (int h = 0; h < gN; ++h) if (h != gI) o += gp[(size_t) h][k] * std::pow (10.0, trim[(size_t) h] / 10.0);
+                                band.push_back (o);
+                            }
+                        std::sort (band.begin(), band.end());
+                        if (! band.empty()) bandLoud = band[(size_t) (0.75 * (double) (band.size() - 1))];
+                    }
+                    for (size_t k = 0; k < T; ++k)
+                    {
+                        if (! on[(size_t) gI][k]) continue;
+                        if (gI == gLeadVox)
+                        {
+                            double o = 0;
+                            for (int h = 0; h < gN; ++h) if (h != gI) o += gp[(size_t) h][k] * std::pow (10.0, trim[(size_t) h] / 10.0);
+                            if (o < bandLoud) continue;
+                        }
+                        double tot = 0, w = 0;
+                        for (int h = 0; h < gN; ++h)
+                        {
+                            tot += gp[(size_t) h][k] * std::pow (10.0, trim[(size_t) h] / 10.0);
+                            if (on[(size_t) h][k]) w += weight[h];
+                        }
+                        const double mine = gp[(size_t) gI][k] * std::pow (10.0, trim[(size_t) gI] / 10.0);
+                        if (tot <= 0 || mine <= 0 || w <= 0) continue;
+                        d.push_back (10.0 * std::log10 ((mine / tot) / (weight[gI] / w)));
+                    }
+                    if (d.size() < (gI == gLeadVox ? 8u : 30u)) continue;
+                    std::sort (d.begin(), d.end());
+                    err[(size_t) gI] = d[(size_t) (0.5 * (double) (d.size() - 1))];
+                }
+            };
+            for (int it = 0; it < 24; ++it)
+            {
+                measure();
+                for (int gI = 0; gI < gN; ++gI)
+                {
+                    const double lo = gI == gLeadVox ? -4.0 : -10.0, hi = gI == gLeadVox ? 6.0 : 4.0;
+                    trim[(size_t) gI] = juce::jlimit (lo, hi, trim[(size_t) gI] - 0.5 * err[(size_t) gI]);
+                }
+                // only the levels against each other matter: take out what every group moved together
+                double sw = 0, sm = 0;
+                for (int gI = 0; gI < gN; ++gI)
+                    if (members[(size_t) gI] > 0 && onCount[(size_t) gI] >= 30) { sw += weight[gI]; sm += weight[gI] * trim[(size_t) gI]; }
+                if (sw > 0) for (auto& v : trim) v -= sm / sw;
+            }
+            // keep the whole mix about where it was: nothing goes up more than it has to
+            double top = 0;
+            for (int gI = 0; gI < gN; ++gI) if (members[(size_t) gI] > 0 && onCount[(size_t) gI] >= 30) top = std::max (top, trim[(size_t) gI]);
+            const double lift = juce::jmax (0.0, top - 4.0);
+            for (int gI = 0; gI < gN; ++gI)
+            {
+                if (members[(size_t) gI] == 0 || onCount[(size_t) gI] < 30) continue;
+                double t = std::round ((trim[(size_t) gI] - lift) * 2.0) / 2.0;   // half-dB steps
+                if (std::abs (t) < 1.5) continue;                                // within 1.5 dB of its place: leave it
+                balanced = true;
+                const double was = -t;   // where it sat against its place before the move
+                const double gk = std::pow (10.0, t / 10.0);
+                for (size_t i = 0; i < n; ++i)
+                {
+                    if (grp[i] != gI) continue;
+                    for (int b = 0; b < kNumBands; ++b) { tot[(size_t) b] -= c[i][(size_t) b] * (1.0 - gk); all -= c[i][(size_t) b] * (1.0 - gk); c[i][(size_t) b] *= gk; }
+                    auto& p = plans[i];
+                    p.trimDb = (float) t;
+                    p.why.add ("BALANCE " + juce::String (t > 0 ? "+" : "") + juce::String (t, 1) + " dB: " + gName[gI] + " sat about "
+                               + juce::String (std::abs (was), 1) + " dB " + (was < 0 ? "under" : "over") + " " + (gI == gKit || gI == gRhythm || gI == gBackVox || gI == gKeys ? "their" : "its")
+                               + " place in a " + G + " balance" + (gI == gLeadVox ? " in the loudest parts (where a vocal gets buried)" : "")
+                               + ". Levels first, then tone: everything below is planned from the balanced mix.");
+                }
+            }
+            if (balanced)
+                for (size_t i = 0; i < n; ++i)
+                {
+                    double m = 0; for (int b = 0; b < kNumBands; ++b) m += c[i][(size_t) b];
+                    plans[i].share = all > 0 ? (float) (m / all) : 0.0f;
+                }
+        }
+    }
+
     auto want = planFixes (mix, nullptr, 0.0f, false, g).p.eq;
+    if (balanced && all > 0 && allBefore > 0)
+        for (int b = 0; b < kNumBands; ++b)
+            if (tot[(size_t) b] > 0 && totBefore[(size_t) b] > 0)
+            {
+                const double moved = 10.0 * std::log10 ((tot[(size_t) b] / all) / (totBefore[(size_t) b] / allBefore));
+                want[(size_t) b] = (float) std::round ((want[(size_t) b] - moved) * 10.0) / 10.0f;
+            }
 
     // 1b) level before tone: when one track swamps the mix (a drum kit making 70 % of it), the bands the
     //     mix is light in are usually the other tracks' bands. Turning that one track down is one honest
@@ -253,6 +420,7 @@ inline TracksResult planTracks (const Features& mix, const GenreProfile& g, std:
         for (size_t i = 0; i < n; ++i)
         {
             if (isLeadVocal (plans[i].role) || roleIs (plans[i].role, { "Backing Vocals" })) continue;
+            if (balanced) break;   // BALANCE already set the levels
             if (plans[i].share >= 0.35f && (big == n || plans[i].share > plans[big].share)) big = i;
         }
         if (big < n && all > 0)
@@ -458,7 +626,7 @@ inline TracksResult planTracks (const Features& mix, const GenreProfile& g, std:
             const bool isLead = isLeadVocal (p.role), isBack = roleIs (p.role, { "Backing" });
             const float t = isLead ? leadT : (isBack ? backT : 0.0f);
             const auto r = std::round (t * 10.0f) / 10.0f;
-            if (std::abs (r) < 0.5f || ! (isLead || isBack)) continue;
+            if (balanced || std::abs (r) < 0.5f || ! (isLead || isBack)) continue;   // BALANCE already placed the vocals
             p.trimDb = r;
             p.why.add ("TRIM " + juce::String (r > 0 ? "+" : "") + juce::String (r, 1) + " dB: " + (isLead ? leadWhy : backWhy) + ".");
         }

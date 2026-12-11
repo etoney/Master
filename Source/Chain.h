@@ -240,7 +240,8 @@ inline ChainPlan planChain (const Features& in, const GenreProfile& g, bool head
 
     // ---- CUTTHROAT: shave the peaks that stick out, so the rest of the chain can get loud cleanly
     float shave = 0.0f;
-    if (zPlr > 0.8f) shave = juce::jlimit (1.5f, 6.0f, in.plr - g.stat (fPlr).mean + 1.0f);
+    // never more than 3 dB: past that the kick and snare audibly flatten (the rest is the glue's job)
+    if (zPlr > 0.8f) shave = juce::jlimit (1.5f, 3.0f, in.plr - g.stat (fPlr).mean + 1.0f);
     else if (gain > 4.0f && ! squashed && ! headroom) shave = 2.0f;   // (shaving for loudness is the mastering step's job)
     if (shave > 0.0f)
     {
@@ -286,7 +287,7 @@ inline ChainPlan planChain (const Features& in, const GenreProfile& g, bool head
         const float zW = g.z (fWidth, in.width);
         if (std::abs (zW) >= 1.2f)
         {
-            width = std::round (juce::jlimit (60.0f, 150.0f, 100.0f * std::pow (10.0f, (g.stat (fWidth).mean - in.width) / 20.0f)));
+            width = std::round (juce::jlimit (60.0f, 130.0f, 100.0f * std::pow (10.0f, (g.stat (fWidth).mean - in.width) / 20.0f)));
             whyWidth = width > 100.0f ? "The mix is narrower than " + G + "; widening the sides (the lows below 120 Hz stay put)."
                                       : "The sides are louder than " + G + " usually has; narrowing a little makes it hold up in mono.";
         }
@@ -305,10 +306,11 @@ inline ChainPlan planChain (const Features& in, const GenreProfile& g, bool head
         if (headroom)
         {
             // peaks land just under -6 dBFS; no loudness push, the mastering step does that
-            out = juce::jlimit (-12.0f, 12.0f, std::round ((-6.3f - (in.truePeak - shave)) * 10.0f) / 10.0f);
-            if (squashed) out = std::min (out, 0.0f);
+            // never a boost here: DISCIPLINE, saturation and width all add level of their own, and any push
+            // lands on the -6 dB ceiling as audible clipping on the drums. Only turn down if the peaks are over.
+            out = juce::jlimit (-12.0f, 0.0f, std::round ((-6.3f - (in.truePeak - shave)) * 10.0f) / 10.0f);
             whyOut = "OUTPUT set so your peaks (" + juce::String (in.truePeak, 1) + " dBTP" + (shave > 0.0f ? ", after Cutthroat" : "") + ") land just under -6 dB. "
-                     "No loudness push: that's left for the mastering step, with 6 dB of headroom to work in.";
+                     "Never turned up here: the -6 dB ceiling would clip the drums. Loudness is left for the mastering step, with 6 dB of headroom to work in.";
         }
 
         s.params = { { "discipline", discipline }, { "saturation", sat }, { "satType", (float) type }, { "analog", 0.0f }, { "mix", 100.0f },
