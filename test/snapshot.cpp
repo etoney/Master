@@ -453,6 +453,40 @@ int main (int argc, char** argv)
         tr[3].sibP50 = -25; tr[3].sibP95 = 0; tr[3].sibPerMin = 120; tr[3].sibSeconds = 40;
         auto res = mst::planTracks (mix, rock, tr, mixS);
         check (res.tracks.size() == 4, "a plan for every linked track");
+        bool noTrimNeeded = true;
+        for (auto& t : res.tracks) if (! mst::isLeadVocal (t.role) && std::abs (t.trimDb) > 0.01f) noTrimNeeded = false;
+        check (noTrimNeeded, "no track swamps this mix: no level TRIM on the instruments");
+        // LEVEL BEFORE TONE: a drum kit making most of the mix (sub, top), guitars carrying the light mids
+        {
+            auto dm = meansOf (rock);
+            dm.band[0] += 4.0f; dm.band[8] += 2.0f; dm.band[9] += 2.0f;            // sub and top heavy (all drums)
+            dm.band[3] -= 3.0f; dm.band[4] -= 4.0f; dm.band[5] -= 4.0f;            // the mids are light (the guitars')
+            float tt = 0; for (auto v : dm.band) tt += std::pow (10.0f, v / 10.0f);
+            for (auto& v : dm.band) v -= 10.0f * std::log10 (tt);
+            std::vector<mst::TrackInfo> dtr (2);
+            const double dbp[2][10] = { { 1.0, 0.6, 0.5, 0.15, 0.08, 0.08, 0.15, 0.3, 0.4, 0.3 },     // drums
+                                        { 0.005, 0.03, 0.15, 0.35, 0.45, 0.4, 0.25, 0.1, 0.02, 0.005 } };   // rhythm guitar
+            std::vector<float> dS (T, 0.0f);
+            for (int i = 0; i < 2; ++i)
+            {
+                dtr[(size_t) i].id = "d" + juce::String (i); dtr[(size_t) i].name = i == 0 ? "EZdrummer" : "Rhythm Gtr";
+                dtr[(size_t) i].role = i == 0 ? "Drums" : "Rhythm Guitar"; dtr[(size_t) i].seconds = 40;
+                double total = 0; for (int b = 0; b < 10; ++b) { dtr[(size_t) i].bandPow[(size_t) b] = dbp[i][b]; total += dbp[i][b]; }
+                for (int k = 0; k < T; ++k)
+                {
+                    const double v = total * (i == 0 ? (k % 4 == 0 ? 3.0 : 0.6) : 1.0 + 0.3 * std::sin (k * 0.2));
+                    dtr[(size_t) i].series.push_back ((float) v);
+                    dS[(size_t) k] += (float) (v * (i == 0 ? 2.5 : 1.0));
+                }
+            }
+            const auto dr = mst::planTracks (dm, rock, dtr, dS);
+            const auto& drums = dr.tracks[0];
+            const auto& gtr = dr.tracks[1];
+            check (drums.trimDb <= -1.0f && drums.trimDb >= -6.0f && drums.why.joinIntoString (" ").contains ("of the whole mix"),
+                   juce::String::formatted ("LEVEL BEFORE TONE: the drums making %.0f%% of the mix get TRIM %.1f dB first", drums.share * 100.0f, drums.trimDb));
+            float gtrBoost = 0; for (auto v : gtr.eq) gtrBoost = std::max (gtrBoost, v);
+            check (gtrBoost < 6.0f, juce::String::formatted ("so the guitar needs less EQ boost (biggest %+.1f dB)", gtrBoost));
+        }
         bool gainsOk = true;
         for (int i = 0; i < 4; ++i) gainsOk = gainsOk && std::abs (res.tracks[(size_t) i].gainToMix - (float) fader[i]) < 0.1f * (float) fader[i];
         check (gainsOk, juce::String::formatted ("each track's fader found from the fingerprints (%.2f %.2f %.2f %.2f)", res.tracks[0].gainToMix, res.tracks[1].gainToMix, res.tracks[2].gainToMix, res.tracks[3].gainToMix));
@@ -1702,6 +1736,47 @@ int main (int argc, char** argv)
         run ("listen", "on");
         r = run ("summon");
         check (! (bool) r.getProperty ("ok", true) && r.getProperty ("error", "").toString().contains ("Unknown"), "Overlord: unknown commands are refused");
+        // a profile from songs anywhere: The Master links them into My Profiles and measures them
+        {
+            auto refs = juce::File::getSpecialLocation (juce::File::tempDirectory).getChildFile ("overlord-refs");
+            refs.deleteRecursively(); refs.createDirectory();
+            const auto song = refs.getChildFile ("Ref Song.wav");
+            {
+                juce::WavAudioFormat wav;
+                std::unique_ptr<juce::OutputStream> os (song.createOutputStream());
+                std::unique_ptr<juce::AudioFormatWriter> w (wav.createWriterFor (os.get(), SR, 2, 24, {}, 0));
+                if (w != nullptr) os.release();
+                juce::AudioBuffer<float> b (2, (int) SR);
+                juce::Random rnd (7);
+                for (int sec = 0; sec < 40; ++sec)
+                {
+                    for (int ch = 0; ch < 2; ++ch) for (int i = 0; i < b.getNumSamples(); ++i) b.setSample (ch, i, (rnd.nextFloat() * 2.0f - 1.0f) * 0.25f);
+                    if (w != nullptr) w->writeFromAudioSampleBuffer (b, 0, b.getNumSamples());
+                }
+            }
+            last = juce::var();
+            auto m = cdlink::Endpoint::makeMessage ("master-command");
+            m->setProperty ("command", "make-profile"); m->setProperty ("value", "Overlord Test");
+            juce::Array<juce::var> list; list.add (song.getFullPathName()); list.add ("/no/such/song.wav"); list.add ("relative.wav");
+            m->setProperty ("songs", list);
+            ov.send (m);
+            for (int i = 0; i < 60 && ! last.isObject(); ++i) pump (25);
+            check (last.getProperty ("error", "").toString().contains ("couldn't add") && mst::SongFolders::root().getChildFile ("Overlord Test").getChildFile ("Ref Song.wav").existsAsFile(),
+                   "Overlord: make-profile links the song into My Profiles and says which paths it couldn't add");
+            bool measured = false;
+            for (int i = 0; i < 80 && ! measured; ++i)
+            {
+                pump (100);
+                const auto r2 = run ({});
+                if (auto* a = r2.getProperty ("report", {}).getProperty ("my_profiles", {}).getArray())
+                    for (auto& f : *a) if (f.getProperty ("name", "").toString() == "Overlord Test" && (int) f.getProperty ("songs_measured", 0) == 1) measured = true;
+            }
+            check (measured, "Overlord: the new profile shows up in the report with its song measured");
+            r = run ("genre", "Overlord Test");
+            check ((bool) r.getProperty ("ok", false) && p.getGenreChoice() == "myOverlordTest", "Overlord: and can be picked by name right away");
+            r = run ("genre", "auto");
+            refs.deleteRecursively();
+        }
         bool peer = false; for (auto& pr : p.getPeers()) if (pr.kind == "overlord") peer = true;
         check (! peer && p.remoteVersion.load() > 0, "Overlord isn't a plugin in the chain; the editor is told to catch up");
     }
