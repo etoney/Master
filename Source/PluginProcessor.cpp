@@ -672,6 +672,7 @@ void MasterProcessor::startOver()
         { "freak",      { { "amount", 0.0f }, { "output", 0.0f } } },
         { "servant",    { { "toneOn", 0.0f }, { "compOn", 0.0f }, { "transOn", 0.0f }, { "deessOn", 0.0f }, { "trim", 0.0f } } },
         { "lowblow",    { { "depth", 0.0f } } },
+        { "afterlife",  { { "rv_send", 0.0f } } },   // the reverb out while The Master listens (the delay stays yours)
         { "flatliner",  { { "ride", 0.0f }, { "output", 0.0f } } } };
     if (link)
         for (auto& [id, p] : peers)
@@ -780,11 +781,11 @@ juce::String MasterProcessor::prescribe (bool fromFrozen)
     std::set<juce::String> ridden;
     for (auto& [id, p] : peers)
     {
-        if (p.kind != "buzzkill" && p.kind != "flatliner" && p.kind != "lowblow" && ! ((p.kind == "chopshop" || p.kind == "dominatrix" || p.kind == "freak") && isTrackPeer (id))) continue;
+        if (p.kind != "buzzkill" && p.kind != "flatliner" && p.kind != "lowblow" && p.kind != "afterlife" && ! ((p.kind == "chopshop" || p.kind == "dominatrix" || p.kind == "freak") && isTrackPeer (id))) continue;
         mst::HelperInfo h;
         h.id = id; h.kind = p.kind; h.extra = p.extra;
         h.track = p.extra.getProperty ("track", "").toString();
-        if (p.kind != "flatliner" && h.track.isNotEmpty() && busNames.contains (h.track))
+        if (p.kind != "flatliner" && p.kind != "afterlife" && h.track.isNotEmpty() && busNames.contains (h.track))
         {
             busNotes.add (juce::String (mst::plugDisplayName (p.kind)) + " is on " + h.track + ", a bus. Take it off: "
                           + (p.kind == "lowblow" ? "Low Blow goes on the bass track only, with the kick on its sidechain."
@@ -802,7 +803,7 @@ juce::String MasterProcessor::prescribe (bool fromFrozen)
         }
         else
         {
-            h.role = p.kind == "flatliner" ? "Lead" : (p.kind == "lowblow" || p.kind == "dominatrix" ? "Bass" : (p.kind == "chopshop" ? "Drums" : (p.kind == "freak" ? "Unmask" : "Rhythm")));
+            h.role = p.kind == "flatliner" ? "Lead" : (p.kind == "lowblow" || p.kind == "dominatrix" ? "Bass" : (p.kind == "chopshop" ? "Drums" : (p.kind == "freak" ? "Unmask" : (p.kind == "afterlife" ? "" : "Rhythm"))));
             // Flatliner on a vocal bus rides every vocal track that feeds it: their Servants don't
             // also need a compressor for the jumps
             if (p.kind == "flatliner" && h.track.containsIgnoreCase ("bus") && mst::guitarName (h.track))
@@ -918,6 +919,12 @@ juce::String MasterProcessor::prescribe (bool fromFrozen)
         else if (h.kind == "dominatrix") chainPlan.tracks.push_back (mst::planTrackDom (h, trackInfo(), G));
         else if (h.kind == "freak") chainPlan.tracks.push_back (mst::planUnmaskFreak (h.id, h.track, unmask, tracks, freakKeyHeard (h.extra)));
         else if (h.kind == "lowblow") { chainPlan.tracks.push_back (mst::planLowBlow (h, clash, G)); anyLowBlow = true; }
+        else if (h.kind == "afterlife")
+        {
+            int curSpace = 0;
+            if (auto it = peers.find (h.id); it != peers.end()) curSpace = (int) (double) it->second.params.getProperty ("rv_space", 0.0);
+            chainPlan.tracks.push_back (mst::planAfterlife (h, in, G, curSpace));
+        }
         else if (h.kind == "buzzkill") { chainPlan.tracks.push_back (mst::planBuzzKill (h, in, G)); anyBuzz = true; }
         else                      { chainPlan.tracks.push_back (mst::planFlatliner (h, G)); anyFlat = true; }
     }

@@ -41,6 +41,9 @@ struct GenreProfile
     juce::String id, name, source { "seed" };
     int tracks = 0;
     std::array<Stat, numFeatures> s {};
+    // the space in the reference songs (reverb decay in s, tail level in dB): 0 = not measured
+    float spaceDecay = 0.0f, spaceTailDb = 0.0f;
+    bool hasSpace() const { return spaceDecay > 0.05f; }
 
     Stat stat (int f) const { return s[(size_t) f]; }
     float z (int f, float v) const { const auto st = stat (f); return (v - st.mean) / juce::jmax (1e-4f, st.sd); }
@@ -61,6 +64,7 @@ struct GenreProfile
             fo->setProperty (featureKey (f), juce::var (so));
         }
         o->setProperty ("features", juce::var (fo));
+        if (hasSpace()) { o->setProperty ("spaceDecay", (double) spaceDecay); o->setProperty ("spaceTailDb", (double) spaceTailDb); }
         return juce::var (o);
     }
 
@@ -82,6 +86,8 @@ struct GenreProfile
             if (! std::isfinite (m) || ! std::isfinite (sd) || sd <= 0.0) { err = out.name + ": bad numbers for " + featureKey (f); return false; }
             out.s[(size_t) f] = { (float) m, juce::jmax (minSd (f), (float) sd) };
         }
+        out.spaceDecay = (float) (double) v.getProperty ("spaceDecay", 0.0);
+        out.spaceTailDb = (float) (double) v.getProperty ("spaceTailDb", 0.0);
         return true;
     }
 };
@@ -157,6 +163,14 @@ inline GenreProfile buildProfile (const juce::String& id, const juce::String& na
         for (auto& t : tracks) v += juce::square (t.get (f) - m);
         v = tracks.size() > 1 ? v / (n - 1.0) : 0.0;
         g.s[(size_t) f] = { (float) m, juce::jmax (minSd (f), (float) std::sqrt (v)) };
+    }
+    // the space: the median over the songs it could be measured on
+    std::vector<float> dec, tail;
+    for (auto& t : tracks) if (t.hasSpace()) { dec.push_back (t.decay); tail.push_back (t.tailDb); }
+    if (! dec.empty())
+    {
+        std::sort (dec.begin(), dec.end()); std::sort (tail.begin(), tail.end());
+        g.spaceDecay = dec[dec.size() / 2]; g.spaceTailDb = tail[tail.size() / 2];
     }
     return g;
 }

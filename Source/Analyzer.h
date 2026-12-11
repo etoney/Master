@@ -23,7 +23,7 @@
 
 namespace mst
 {
-constexpr int kAnalyzerVersion = 1;
+constexpr int kAnalyzerVersion = 2;   // 2: the space (reverb decay and tail level)
 constexpr int kNumBands = 10;
 
 struct BandDef { const char* key; const char* label; const char* range; float lo, hi; };
@@ -72,6 +72,13 @@ struct Features
     // levelSwing = the same for the range's own level (includes the song's ups and downs). 0 = not measured.
     std::array<float, kNumBands> swing {}, levelSwing {};
     std::array<float, kNumBands> swingSpread {};   // p75 - p25 of the share: big when the range jumps on every beat (drums), small for rare jumps
+    // THE SPACE: what rings on after the band stops (reverb and room). Measured in 400 Hz - 5 kHz after
+    // sharp stops: decay = how long the tail takes to fall 60 dB (s, from its slope); tail = how loud the
+    // tail is 150 ms after the stop, against the sound before it (dB; higher = wetter). spaceEvents = how
+    // many stops it was measured on (0 = not enough to tell).
+    float decay = 0.0f, tailDb = 0.0f;
+    int spaceEvents = 0;
+    bool hasSpace() const { return spaceEvents >= 6; }
 
     float get (int f) const
     {
@@ -120,6 +127,9 @@ struct Features
         o->setProperty ("levelSwing", lsw);
         juce::Array<juce::var> ssp; for (auto v : swingSpread) ssp.add ((double) v);
         o->setProperty ("swingSpread", ssp);
+        o->setProperty ("decay", (double) decay);
+        o->setProperty ("tailDb", (double) tailDb);
+        o->setProperty ("spaceEvents", spaceEvents);
         return juce::var (o);
     }
     static Features fromVar (const juce::var& v)
@@ -139,6 +149,9 @@ struct Features
         if (auto* a = v.getProperty ("swing", {}).getArray()) for (int b = 0; b < juce::jmin (kNumBands, a->size()); ++b) x.swing[(size_t) b] = (float) (double) (*a)[b];
         if (auto* a = v.getProperty ("swingSpread", {}).getArray()) for (int b = 0; b < juce::jmin (kNumBands, a->size()); ++b) x.swingSpread[(size_t) b] = (float) (double) (*a)[b];
         if (auto* a = v.getProperty ("levelSwing", {}).getArray()) for (int b = 0; b < juce::jmin (kNumBands, a->size()); ++b) x.levelSwing[(size_t) b] = (float) (double) (*a)[b];
+        x.decay = (float) (double) v.getProperty ("decay", 0.0);
+        x.tailDb = (float) (double) v.getProperty ("tailDb", 0.0);
+        x.spaceEvents = (int) v.getProperty ("spaceEvents", 0);
         x.valid = x.seconds >= 1.0;
         return x;
     }
@@ -159,6 +172,12 @@ struct Biquad
     void setRaw (double B0, double B1, double B2, double A0, double A1, double A2)
     {
         b0 = B0 / A0; b1 = B1 / A0; b2 = B2 / A0; a1 = A1 / A0; a2 = A2 / A0;
+    }
+    void highpass (double sr, double f, double q)
+    {
+        const double w = juce::MathConstants<double>::twoPi * juce::jlimit (1.0, sr * 0.49, f) / sr;
+        const double cw = std::cos (w), al = std::sin (w) / (2.0 * q);
+        setRaw ((1 + cw) / 2, -(1 + cw), (1 + cw) / 2, 1 + al, -2 * cw, 1 - al);
     }
     void lowpass (double sr, double f, double q)
     {
@@ -217,6 +236,10 @@ public:
         os = std::make_unique<juce::dsp::Oversampling<float>> (2, 2, juce::dsp::Oversampling<float>::filterHalfBandFIREquiripple, true, false);
         os->initProcessing ((size_t) kTpChunk);
         tpBuf.setSize (2, kTpChunk);
+        spHp[0].highpass (sr, 400.0, 0.70710678); spHp[1].highpass (sr, 400.0, 0.70710678);
+        spLp[0].lowpass (sr, 5000.0, 0.70710678); spLp[1].lowpass (sr, 5000.0, 0.70710678);
+        envLen = juce::jmax (1, (int) std::lround (sr * 0.01));
+        env.reserve (60000);
         humLen = juce::jmax (1, (int) std::lround (sr));
         humBuf.assign ((size_t) humLen, 0.0f);
         blocks.reserve (36000);
@@ -240,6 +263,9 @@ public:
         tpFill = 0; tpMax = 0; spMax = 0;
         clipRun[0] = clipRun[1] = 0; clipSign[0] = clipSign[1] = 0; clipEvents = 0;
         humFill = 0; humSeconds = 0; quietSeconds = 0; humBest = 0; humBestHz = 0;
+        for (auto& b : spHp) b.reset();
+        for (auto& b : spLp) b.reset();
+        env.clear(); envAcc = 0; envFill = 0;
     }
 
     void process (const float* L, const float* R, int n)
@@ -287,6 +313,17 @@ public:
             // long-term spectrum
             inL[(size_t) inFill] = l; inR[(size_t) inFill] = r;
             if (++inFill >= N) analyseFrame();
+
+            // the space: a 10 ms envelope of the mono 400 Hz - 5 kHz range
+            {
+                const double sp = spLp[1].process (spLp[0].process (spHp[1].process (spHp[0].process (0.5 * (ld + rd)))));
+                envAcc += sp * sp;
+                if (++envFill >= envLen)
+                {
+                    env.push_back ((float) (10.0 * std::log10 (std::max (1e-20, envAcc / (double) envLen))));
+                    envAcc = 0; envFill = 0;
+                }
+            }
 
             // hum, in 1 second mono pieces
             humBuf[(size_t) humFill] = 0.5f * (l + r);
@@ -371,6 +408,8 @@ public:
                 }
         }
 
+        measureSpace (f);
+
         // stereo
         f.correlation = sLL > 0 && sRR > 0 ? (float) juce::jlimit (-1.0, 1.0, sLR / std::sqrt (sLL * sRR)) : 1.0f;
         f.lowCorrelation = lLL > 1e-9 && lRR > 1e-9 ? (float) juce::jlimit (-1.0, 1.0, lLR / std::sqrt (lLL * lRR)) : 1.0f;
@@ -409,6 +448,59 @@ private:
         std::sort (v.begin(), v.end());
         auto pct = [&] (double q) { return v[(size_t) juce::jlimit (0, (int) v.size() - 1, (int) std::lround (q * (double) (v.size() - 1)))]; };
         return pct (0.95) - pct (0.10);
+    }
+
+    // THE SPACE. A "stop" is a 10 ms step at least 12 dB under a loud peak (top 15 dB of the song) within
+    // 150 ms of it: the band (or a hit) stopped, and what's left is the room and the reverb. The tail's
+    // slope over the next 400 ms (while it keeps falling, until something new starts) gives the decay;
+    // its level 150 ms after the stop, against the peak, gives how wet it is. Medians over every stop.
+    void measureSpace (Features& f) const
+    {
+        const int E = (int) env.size();
+        if (E < 300) return;
+        std::vector<float> sorted (env);
+        std::sort (sorted.begin(), sorted.end());
+        const float loud = sorted[(size_t) (0.95 * (double) (E - 1))], floorDb = sorted[(size_t) (0.05 * (double) (E - 1))];
+        if (loud < -80.0f) return;
+        std::vector<float> decays, tails;
+        int k = 5;
+        while (k < E - 50)
+        {
+            const float pk = env[(size_t) k];
+            bool isPeak = pk > loud - 15.0f;
+            for (int d = -5; d <= 5 && isPeak; ++d) if (d != 0 && env[(size_t) (k + d)] > pk) isPeak = false;
+            if (! isPeak) { ++k; continue; }
+            int j = -1;
+            for (int t = k + 1; t <= k + 15 && t < E; ++t) if (env[(size_t) t] < pk - 12.0f) { j = t; break; }
+            if (j < 0) { ++k; continue; }
+            // fit the tail from the stop while it keeps falling and stays above the noise floor
+            double sx = 0, sy = 0, sxx = 0, sxy = 0; int cnt = 0;
+            float lowest = env[(size_t) j];
+            int t = j;
+            for (; t < juce::jmin (E, j + 40); ++t)
+            {
+                const float v = env[(size_t) t];
+                if (v > lowest + 3.0f || v < floorDb + 3.0f) break;   // something new started, or it's down in the noise
+                lowest = std::min (lowest, v);
+                const double x = (double) (t - j) * 0.01;
+                sx += x; sy += v; sxx += x * x; sxy += x * v; ++cnt;
+            }
+            if (cnt >= 10)
+            {
+                const double slope = (cnt * sxy - sx * sy) / std::max (1e-9, cnt * sxx - sx * sx);   // dB per second
+                if (slope < -5.0)
+                {
+                    decays.push_back ((float) juce::jlimit (0.1, 10.0, 60.0 / -slope));
+                    if (j + 15 < t) tails.push_back (env[(size_t) (j + 15)] - pk);
+                }
+            }
+            k = juce::jmax (t, k + 20);
+        }
+        if (decays.size() < 6) { f.spaceEvents = (int) decays.size(); return; }
+        auto median = [] (std::vector<float> v) { std::sort (v.begin(), v.end()); return v[v.size() / 2]; };
+        f.decay = median (decays);
+        f.tailDb = tails.empty() ? -40.0f : median (tails);
+        f.spaceEvents = (int) decays.size();
     }
 
     void flushTruePeak()
@@ -535,6 +627,10 @@ private:
     int tpFill = 0;
     float tpMax = 0, spMax = 0;
     int clipRun[2] { 0, 0 }, clipSign[2] { 0, 0 }, clipEvents = 0;
+
+    std::array<Biquad, 2> spHp, spLp;
+    std::vector<float> env;               // the 400 Hz - 5 kHz range, 10 ms steps, dB (for the space)
+    double envAcc = 0; int envLen = 480, envFill = 0;
 
     std::vector<float> humBuf;
     int humLen = 48000, humFill = 0;

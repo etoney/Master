@@ -188,6 +188,7 @@ inline juce::String plugDisplayName (const juce::String& kind)
     if (kind == "buzzkill") return "Dead Air";
     if (kind == "flatliner") return "Flatliner";
     if (kind == "lowblow") return "Low Blow";
+    if (kind == "afterlife") return "Afterlife";
     if (kind == "master") return "The Master";
     return kind;
 }
