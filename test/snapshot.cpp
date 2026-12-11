@@ -1833,6 +1833,31 @@ int main (int argc, char** argv)
             check (measured, "Overlord: the new profile shows up in the report with its song measured");
             r = run ("genre", "Overlord Test");
             check ((bool) r.getProperty ("ok", false) && p.getGenreChoice() == "myOverlordTest", "Overlord: and can be picked by name right away");
+            // the reference song is removed: the profile keeps its measurements (the link stays)
+            song.deleteFile();
+            bool kept = false;
+            for (int i = 0; i < 45; ++i)
+            {
+                pump (100);
+                const auto r2 = run ({});
+                if (auto* a = r2.getProperty ("report", {}).getProperty ("my_profiles", {}).getArray())
+                    for (auto& f : *a) if (f.getProperty ("name", "").toString() == "Overlord Test") kept = (int) f.getProperty ("songs_measured", 0) == 1;
+                if (i > 36 && kept) break;
+            }
+            check (kept, "a profile keeps a linked song's measurements after the song's audio is removed");
+            // deleting the link itself takes the song out
+            mst::SongFolders::root().getChildFile ("Overlord Test").getChildFile ("Ref Song.wav").deleteFile();
+            bool gone = false;
+            for (int i = 0; i < 40 && ! gone; ++i)
+            {
+                pump (100);
+                const auto r2 = run ({});
+                gone = true;
+                if (auto* a = r2.getProperty ("report", {}).getProperty ("my_profiles", {}).getArray())
+                    for (auto& f : *a) if (f.getProperty ("name", "").toString() == "Overlord Test" && (int) f.getProperty ("songs_measured", 0) > 0) gone = false;
+            }
+            check (gone, "deleting the link in My Profiles takes the song out of the profile");
+            mst::SongFolders::root().getChildFile ("Overlord Test").deleteRecursively();
             r = run ("genre", "auto");
             refs.deleteRecursively();
         }
