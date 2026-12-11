@@ -1525,6 +1525,18 @@ juce::var MasterProcessor::linkReport() const
         x->setProperty ("confirmed", e.confirmed);
         log.add (juce::var (x));
     }
+    {
+        juce::Array<juce::var> mine;
+        for (auto& f : songs.getFolders())
+        {
+            auto* x = new juce::DynamicObject();
+            x->setProperty ("name", f.name); x->setProperty ("id", f.id);
+            x->setProperty ("songs_measured", f.songs); x->setProperty ("songs_unreadable", f.failed);
+            mine.add (juce::var (x));
+        }
+        o->setProperty ("my_profiles", mine);
+        if (songs.getMeasuring().isNotEmpty()) o->setProperty ("measuring_song", songs.getMeasuring());
+    }
     o->setProperty ("master_bus_status", bus);
     o->setProperty ("order_known", chainOrderKnown());
     o->setProperty ("your_tracks", trk);
@@ -1592,6 +1604,7 @@ void MasterProcessor::onOverlordMessage (const juce::var& m, const juce::String&
     else if (cmd == "start-over") { startOver(); finish ({}); }
     else if (cmd == "genre")
     {
+        refreshSongProfiles();   // a profile Overlord just made can be picked at once, before the editor's timer catches up
         juce::String id;
         if (value.equalsIgnoreCase ("auto")) id = "auto";
         else
@@ -1600,6 +1613,32 @@ void MasterProcessor::onOverlordMessage (const juce::var& m, const juce::String&
         if (id.isEmpty()) { finish ("No genre or profile called '" + value + "'. See the genres list in the report."); return; }
         setGenreChoice (id);
         finish ({});
+    }
+    else if (cmd == "make-profile")
+    {
+        // a profile from songs anywhere on the computer: The Master makes the folder in My Profiles and
+        // links the songs into it (a shortcut, so the audio is never copied; a copy only where links fail)
+        juce::File folder;
+        if (! createSongProfile (value, folder)) { finish ("Give the profile a name."); return; }
+        static const juce::StringArray exts { ".wav", ".wave", ".aif", ".aiff", ".flac", ".mp3", ".ogg", ".m4a", ".aac" };
+        juce::StringArray added, skipped;
+        if (auto* list = m.getProperty ("songs", {}).getArray())
+            for (auto& v : *list)
+            {
+                const juce::File src (v.toString());
+                if (! juce::File::isAbsolutePath (v.toString()) || ! src.existsAsFile() || ! exts.contains (src.getFileExtension().toLowerCase()))
+                {
+                    skipped.add (src.getFileName().isNotEmpty() ? src.getFileName() : v.toString());
+                    continue;
+                }
+                const auto dest = folder.getChildFile (src.getFileName());
+                if (dest.exists() || src.createSymbolicLink (dest, false) || src.copyFileTo (dest)) added.add (src.getFileName());
+                else skipped.add (src.getFileName());
+            }
+        // measuring happens on The Master's song thread (a few seconds a song): the profile appears in the
+        // report's my_profiles as soon as it's done
+        if (added.isEmpty()) { finish ("No songs could be added" + (skipped.isEmpty() ? juce::String() : ": " + skipped.joinIntoString (", ")) + "."); return; }
+        finish (skipped.isEmpty() ? juce::String() : "Added " + added.joinIntoString (", ") + "; couldn't add " + skipped.joinIntoString (", ") + ".");
     }
     else if (cmd == "output" || cmd == "listen")
     {

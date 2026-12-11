@@ -5,6 +5,8 @@
 //   1. Every linked Servant reports what its track sends to the mix, in The Master's 10 bands,
 //      plus a level fingerprint (100 ms steps). The Master finds each track's real gain into the
 //      mix (faders, buses, sends) by fitting the tracks' fingerprints to its own input.
+//   1b. Level before tone: when one track swamps the mix, a TRIM on it comes first, so the other
+//      tracks' ranges come up without EQ boosts everywhere else.
 //   2. Tone: where the mix misses the genre in a band, the correction is shared out among the
 //      tracks that actually make that band, biggest contributor moves most. ROLES steer it:
 //      kick and bass keep the low end, the lead keeps its presence.
@@ -224,8 +226,70 @@ inline TracksResult planTracks (const Features& mix, const GenreProfile& g, std:
         plans[i].share = all > 0 ? (float) (mine / all) : 0.0f;
     }
 
+    auto want = planFixes (mix, nullptr, 0.0f, false, g).p.eq;
+
+    // 1b) level before tone: when one track swamps the mix (a drum kit making 70 % of it), the bands the
+    //     mix is light in are usually the other tracks' bands. Turning that one track down is one honest
+    //     move instead of EQ boosts on everything else. Try a TRIM of 1-6 dB on the biggest track (not a
+    //     vocal: step 3 balances those) and keep it only if it gets the mix's tone clearly closer.
+    {
+        auto toneErr = [&] (size_t i, double tDb)
+        {
+            const double k = 1.0 - std::pow (10.0, tDb / 10.0);
+            double mine = 0; for (int b = 0; b < kNumBands; ++b) mine += c[i][(size_t) b];
+            const double newAll = all - mine * k;
+            double e = 0;
+            for (int b = 0; b < kNumBands; ++b)
+            {
+                if (tot[(size_t) b] <= 0 || newAll <= 0) continue;
+                const double newTot = tot[(size_t) b] - c[i][(size_t) b] * k;
+                const double moved = 10.0 * std::log10 (std::max (1e-12, newTot / newAll) / (tot[(size_t) b] / all));
+                const double d = want[(size_t) b] - moved;
+                e += d * d;
+            }
+            return e;
+        };
+        size_t big = n;
+        for (size_t i = 0; i < n; ++i)
+        {
+            if (isLeadVocal (plans[i].role) || roleIs (plans[i].role, { "Backing Vocals" })) continue;
+            if (plans[i].share >= 0.35f && (big == n || plans[i].share > plans[big].share)) big = i;
+        }
+        if (big < n && all > 0)
+        {
+            const double e0 = toneErr (big, 0.0);
+            double bestT = 0, bestE = e0;
+            for (double t = -1.0; t >= -6.0 - 1e-9; t -= 0.5)
+                if (const double e = toneErr (big, t); e < bestE) { bestE = e; bestT = t; }
+            if (bestT <= -1.0 && bestE <= 0.7 * e0)
+            {
+                const double gk = std::pow (10.0, bestT / 10.0);
+                double mine = 0; for (int b = 0; b < kNumBands; ++b) mine += c[big][(size_t) b];
+                const double newAll = all - mine * (1.0 - gk);
+                for (int b = 0; b < kNumBands; ++b)
+                {
+                    const double newTot = tot[(size_t) b] - c[big][(size_t) b] * (1.0 - gk);
+                    const double moved = tot[(size_t) b] > 0 ? 10.0 * std::log10 (std::max (1e-12, newTot / newAll) / (tot[(size_t) b] / all)) : 0.0;
+                    want[(size_t) b] = (float) std::round ((want[(size_t) b] - moved) * 10.0) / 10.0f;
+                    tot[(size_t) b] = newTot;
+                    c[big][(size_t) b] *= gk;
+                }
+                all = newAll;
+                auto& p = plans[big];
+                p.trimDb = (float) bestT;
+                p.why.add ("TRIM " + juce::String (bestT, 1) + " dB: this track makes " + juce::String (juce::roundToInt (p.share * 100.0f))
+                           + "% of the whole mix. Turning it down brings the other tracks' ranges up, so less EQ is needed anywhere ("
+                           + juce::String (juce::roundToInt (100.0 * (1.0 - bestE / std::max (1e-9, e0)))) + "% closer to " + G + " on its own).");
+                for (size_t i = 0; i < n; ++i)
+                {
+                    double m = 0; for (int b = 0; b < kNumBands; ++b) m += c[i][(size_t) b];
+                    plans[i].share = all > 0 ? (float) (m / all) : 0.0f;
+                }
+            }
+        }
+    }
+
     // 2) tone: what the whole mix needs, shared out by who makes each band
-    const auto want = planFixes (mix, nullptr, 0.0f, false, g).p.eq;
     for (int b = 0; b < kNumBands; ++b)
     {
         const float W = want[(size_t) b];
