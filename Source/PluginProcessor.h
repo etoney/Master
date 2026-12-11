@@ -155,6 +155,14 @@ public:
     bool isListening() const { return apvts.getRawParameterValue ("listen")->load() > 0.5f; }
     std::atomic<float> inPeak { 0.0f };
 
+    // ---- OVERLORD (Castle Danger's connection for Claude) over Castle Danger Link
+    // Overlord asks for the report with "master-query" and runs the same steps as the buttons with
+    // "master-command" (prescribe, apply, refine, update, measure-again, start-over, genre, output, listen).
+    // Nothing changes on its own: every command is something the user asked Claude for.
+    juce::var linkReport() const;
+    juce::String nextStepName() const;            // what the main button says: PLAY YOUR SONG / PRESCRIBE / APPLY / REFINE / UPDATE
+    std::atomic<int> remoteVersion { 0 };         // bumped after an Overlord command, so the editor catches up
+
     // ---- genres
     mst::ProfileLibrary& getLibrary() { return library; }
     // your own profiles: a folder of songs each (Profiles/My Profiles/<name>)
@@ -171,6 +179,7 @@ public:
 private:
     void parameterChanged (const juce::String&, float) override;
     void onLinkMessage (const juce::var&);
+    void onOverlordMessage (const juce::var&, const juce::String& from);
     void linkTick();
     juce::String resolvePeer (const juce::String& kind) const;
     std::vector<juce::String> detectChain() const;   // peer ids feeding The Master, first .. last

@@ -1287,6 +1287,37 @@ int main (int argc, char** argv)
         check (allLinked, "every prescribed bus plugin is linked");
         check (inOrder, "chain order detected from the level fingerprints (" + posTxt.trim() + ")");
 
+        // Overlord (Claude) joins the link from another process and reads the prescription
+        juce::var ovReport, ovResult;
+        cdlink::Endpoint overlord ("overlord", [&] (const juce::var& m)
+        {
+            const auto t = m.getProperty ("type", "").toString();
+            if (t == "master-report") ovReport = m.getProperty ("report", {});
+            if (t == "master-result") ovResult = m;
+        }, other);
+        overlord.send (cdlink::Endpoint::makeMessage ("master-query"));
+        for (int i = 0; i < 40 && ! ovReport.isObject(); ++i) pump (25);
+        {
+            const auto* bus = ovReport.getProperty ("prescription", {}).getProperty ("master_bus", {}).getArray();
+            const auto* trk = ovReport.getProperty ("prescription", {}).getProperty ("tracks", {}).getArray();
+            const auto* items = ovReport.getProperty ("report", {}).getProperty ("items", {}).getArray();
+            check (ovReport.getProperty ("stage", "").toString() == "prescribed" && ovReport.getProperty ("next_step", "").toString() == "APPLY",
+                   "Overlord: the report says prescribed, next step APPLY (" + ovReport.getProperty ("next_step", "").toString() + ")");
+            check (bus != nullptr && bus->size() == (int) cp.steps.size() && trk != nullptr && trk->size() == (int) cp.tracks.size()
+                   && items != nullptr && ! items->isEmpty() && ovReport.getProperty ("heard", {}).getProperty ("lufs", {}).isDouble(),
+                   "Overlord: gets the master bus plan, every track plan, the report items and the measurements");
+            bool overlordIsPeer = false; for (auto& pr : p.getPeers()) if (pr.kind == "overlord") overlordIsPeer = true;
+            check (! overlordIsPeer, "Overlord is never counted as a plugin in the chain");
+        }
+        {
+            auto refine = cdlink::Endpoint::makeMessage ("master-command"); refine->setProperty ("command", "refine");
+            overlord.send (refine);
+            for (int i = 0; i < 40 && ! ovResult.isObject(); ++i) pump (25);
+            check (ovResult.getProperty ("command", "").toString() == "refine" && ! (bool) ovResult.getProperty ("ok", true)
+                   && ovResult.getProperty ("error", "").toString().contains ("after APPLY") && p.getChainStage() == 1,
+                   "Overlord: REFINE before APPLY is refused with the reason, nothing changes");
+        }
+
         p.setPluginMode (true);
         std::unique_ptr<juce::AudioProcessorEditor> ped (p.createEditor());
         auto* pme = dynamic_cast<MasterEditor*> (ped.get());
@@ -1326,6 +1357,17 @@ int main (int argc, char** argv)
         bool fromShown = false;
         for (auto& e : p.getLog()) if (e.plugin == "Dominatrix" && e.title.startsWith ("OUTPUT  0.0 > ")) fromShown = true;
         check (fromShown, "the log shows old > new values");
+        {
+            ovResult = juce::var();
+            auto again = cdlink::Endpoint::makeMessage ("master-command"); again->setProperty ("command", "apply");
+            overlord.send (again);
+            for (int i = 0; i < 40 && ! ovResult.isObject(); ++i) pump (25);
+            const auto* log = ovResult.getProperty ("report", {}).getProperty ("what_i_changed", {}).getArray();
+            check (! (bool) ovResult.getProperty ("ok", true) && ovResult.getProperty ("error", "").toString().contains ("Already applied")
+                   && ovResult.getProperty ("report", {}).getProperty ("stage", "").toString() == "applied"
+                   && log != nullptr && log->size() == (int) p.getLog().size() && dom.sets == 1,
+                   "Overlord: a second APPLY is refused; the report shows applied and the whole change log");
+        }
         check (p.isFixOn() && p.currentFixParams().loudOn && std::abs (p.currentFixParams().gainDb) < 0.01f && ! p.currentFixParams().dynOn && ! p.currentFixParams().stereoOn,
                "The Master's own part: EQ + safety limiter only");
         pump (800);
@@ -1608,6 +1650,56 @@ int main (int argc, char** argv)
         juce::Image img2 (juce::Image::ARGB, 772 * 2, 198 * 2, true);
         { juce::Graphics g (img2); g.addTransform (juce::AffineTransform::scale (2.0f)); g.fillAll (juce::Colour (0xff1d1815)); cv.paintEntireComponent (g, true); }
         writePng (img2, dir.getChildFile ("your_tracks_scrolled.png"));
+    }
+
+    // ---- OVERLORD: Claude asks for the report and runs the steps over Castle Danger Link
+    {
+        MasterProcessor p;
+        p.setPlayConfigDetails (2, 2, SR, 512);
+        p.prepareToPlay (SR, 512);
+        auto pump = [] (int ms) { juce::MessageManager::getInstance()->runDispatchLoopUntil (ms); };
+        auto other = cdlink::Node::createIsolatedForTesting();
+        juce::var last;
+        cdlink::Endpoint ov ("overlord", [&] (const juce::var& m)
+        {
+            const auto t = m.getProperty ("type", "").toString();
+            if (t == "master-report" || t == "master-result") last = m;
+        }, other);
+        auto run = [&] (const juce::String& cmd, const juce::String& value = {})
+        {
+            last = juce::var();
+            auto m = cdlink::Endpoint::makeMessage (cmd.isEmpty() ? "master-query" : "master-command");
+            if (cmd.isNotEmpty()) { m->setProperty ("command", cmd); if (value.isNotEmpty()) m->setProperty ("value", value); }
+            ov.send (m);
+            for (int i = 0; i < 60 && ! last.isObject(); ++i) pump (25);
+            return last;
+        };
+        auto r = run ({});
+        const auto rep = r.getProperty ("report", {});
+        check (rep.getProperty ("stage", "").toString() == "not prescribed" && rep.getProperty ("next_step", "").toString() == "PLAY YOUR SONG"
+               && rep.getProperty ("genres", {}).getArray() != nullptr && ! rep.getProperty ("genres", {}).getArray()->isEmpty(),
+               "Overlord: a fresh Master reports 'not prescribed', next step PLAY YOUR SONG, and its genres");
+        r = run ("prescribe");
+        check (! (bool) r.getProperty ("ok", true) && r.getProperty ("error", "").toString().contains ("20 seconds") && p.getChainStage() == 0,
+               "Overlord: PRESCRIBE before the song has played is refused (needs 20 seconds)");
+        r = run ("apply");
+        check (! (bool) r.getProperty ("ok", true) && r.getProperty ("error", "").toString().contains ("PRESCRIBE first"), "Overlord: APPLY before PRESCRIBE is refused");
+        r = run ("genre", "Metal");
+        check ((bool) r.getProperty ("ok", false) && p.getGenreChoice() == "metal", "Overlord: picks a genre by name (" + p.getGenreChoice() + ")");
+        r = run ("genre", "Polka");
+        check (! (bool) r.getProperty ("ok", true) && p.getGenreChoice() == "metal", "Overlord: an unknown genre is refused, the choice stays");
+        r = run ("output", "-1");
+        check ((bool) r.getProperty ("ok", false) && ! p.headroomMode() && r.getProperty ("report", {}).getProperty ("output", "").toString().startsWith ("-1"),
+               "Overlord: OUTPUT -1 dB");
+        r = run ("output", "-6");
+        check (p.headroomMode(), "Overlord: OUTPUT back to -6 dB");
+        r = run ("listen", "off");
+        check (! p.isListening(), "Overlord: LISTEN off");
+        run ("listen", "on");
+        r = run ("summon");
+        check (! (bool) r.getProperty ("ok", true) && r.getProperty ("error", "").toString().contains ("Unknown"), "Overlord: unknown commands are refused");
+        bool peer = false; for (auto& pr : p.getPeers()) if (pr.kind == "overlord") peer = true;
+        check (! peer && p.remoteVersion.load() > 0, "Overlord isn't a plugin in the chain; the editor is told to catch up");
     }
 
     std::printf ("\n%d failure(s)\n", failures);

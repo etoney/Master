@@ -1843,6 +1843,20 @@ void MasterEditor::updateReport()
 
 void MasterEditor::timerCallback()
 {
+    if (const int rv = proc.remoteVersion.load(); rv != lastRemote)   // Overlord (Claude) ran a step: show where things stand
+    {
+        const bool first = lastRemote == -1;
+        lastRemote = rv;
+        if (! first)
+        {
+            const int st = proc.getChainStage();
+            if (st >= 2) { reportAfter = true; reportSel.setIndex (1); }
+            if (st == 0 && ! proc.isWaitingForServants()) { reportAfter = false; reportSel.setIndex (0); }
+            lastSnap = -1; lastChainSig = -1; lastLinkVersion = -1;
+            setPage (st >= 1 ? 1 : 0);
+            updateVisibility();
+        }
+    }
     {   // the step bar and the next-step button follow what's happening (a few times a second is plenty)
         static thread_local juce::uint32 lastSteps = 0;
         const auto nowMs = juce::Time::getMillisecondCounter();

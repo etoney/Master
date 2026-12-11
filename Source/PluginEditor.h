@@ -335,6 +335,7 @@ private:
     juce::String chainButtonText() const;
     bool lastOutdated = false;
     int lastLinkVersion = -1, lastChainSig = -1;
+    int lastRemote = -1;   // Overlord ran a step: follow it on screen
     int lastPlanSig = 0;
     std::unique_ptr<juce::FileChooser> chooser;
 
