@@ -462,6 +462,16 @@ int main (int argc, char** argv)
             check (bal.tracks[0].trimDb <= -1.5f && bal.tracks[2].trimDb >= 1.5f && bal.tracks[3].trimDb >= 1.5f && whyAll,
                    juce::String::formatted ("BALANCE first: the loud guitar down (%+.1f), the lead (%+.1f) and snare (%+.1f) up, each with a reason",
                                             bal.tracks[0].trimDb, bal.tracks[2].trimDb, bal.tracks[3].trimDb));
+            // with Overlord connected the same moves go on the faders (visible in the mixer), TRIM untouched
+            const auto fad = mst::planTracks (mix, rock, tr, mixS, {}, {}, true, true);
+            bool same = true;
+            for (size_t i = 0; i < fad.tracks.size(); ++i)
+                same = same && std::abs (fad.tracks[i].faderDb - bal.tracks[i].trimDb) < 0.01f && std::abs (fad.tracks[i].trimDb) < 0.01f;
+            mst::ChainPlan cpF; cpF.tracks = fad.tracks;
+            const auto backF = mst::ChainPlan::fromVar (cpF.toVar());
+            check (same && fad.tracks[0].summary().contains ("FADER -6.0") && fad.tracks[0].why[0].startsWith ("BALANCE (FADER)")
+                   && std::abs (backF.tracks[0].faderDb - fad.tracks[0].faderDb) < 0.01f,
+                   "BALANCE on the faders: with Overlord the moves go to the fader, not TRIM (" + fad.tracks[0].summary() + "), and survive save/load");
             // a mix already in balance is left alone
             std::vector<mst::TrackInfo> ok (5);
             const char* r5[] = { "Kick", "Snare", "Bass", "Rhythm Guitar", "Lead Vocal" };
@@ -1779,6 +1789,10 @@ int main (int argc, char** argv)
         r = run ("listen", "off");
         check (! p.isListening(), "Overlord: LISTEN off");
         run ("listen", "on");
+        r = run ("faders-done");
+        check (! (bool) r.getProperty ("ok", true) && r.getProperty ("error", "").toString().contains ("PRESCRIBE first"),
+               "Overlord: faders-done before a prescription is refused");
+        check (r.getProperty ("report", {}).isObject(), "Overlord: every answer carries the report");
         r = run ("summon");
         check (! (bool) r.getProperty ("ok", true) && r.getProperty ("error", "").toString().contains ("Unknown"), "Overlord: unknown commands are refused");
         // a profile from songs anywhere: The Master links them into My Profiles and measures them

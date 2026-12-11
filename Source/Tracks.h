@@ -43,6 +43,7 @@ struct TrackPlan
     float gainToMix = 1;
     std::array<float, kNumBands> eq {};         // dB per band
     float trimDb = 0, comp = 0, deess = 0, transAtk = 0, transSus = 0;
+    float faderDb = 0;                          // BALANCE move for the track's fader (Overlord moves it; else it goes on TRIM)
     bool compOn = false, deessOn = false, transOn = false;
     juce::StringArray why;
     juce::StringArray bandNotes;                // The Freak on a track: a short reason per band
@@ -58,6 +59,7 @@ struct TrackPlan
         if (deessOn) s.add ("DE-ESS " + juce::String (juce::roundToInt (deess)) + "%");
         if (transOn && std::abs (transAtk) >= 1.0f) s.add ("ATTACK " + juce::String (transAtk > 0 ? "+" : "") + juce::String (juce::roundToInt (transAtk)) + "%");
         if (transOn && std::abs (transSus) >= 1.0f) s.add ("SUSTAIN " + juce::String (transSus > 0 ? "+" : "") + juce::String (juce::roundToInt (transSus)) + "%");
+        if (std::abs (faderDb) >= 0.2f) s.add ("FADER " + juce::String (faderDb > 0 ? "+" : "") + juce::String (faderDb, 1));
         if (std::abs (trimDb) >= 0.2f) s.add ("TRIM " + juce::String (trimDb > 0 ? "+" : "") + juce::String (trimDb, 1));
         return s.isEmpty() ? juce::String ("no change") : s.joinIntoString ("  //  ");
     }
@@ -193,7 +195,7 @@ struct TracksResult
 
 inline TracksResult planTracks (const Features& mix, const GenreProfile& g, std::vector<TrackInfo> tracks, const std::vector<float>& mixSeries,
                                 const std::set<juce::String>& riddenByFlatliner = {}, const std::vector<KeyedFreak>& freaks = {},
-                                bool balance = true)
+                                bool balance = true, bool levelsOnFaders = false)
 {
     TracksResult res;
     if (tracks.empty() || ! mix.valid) return res;
@@ -370,8 +372,8 @@ inline TracksResult planTracks (const Features& mix, const GenreProfile& g, std:
                     if (grp[i] != gI) continue;
                     for (int b = 0; b < kNumBands; ++b) { tot[(size_t) b] -= c[i][(size_t) b] * (1.0 - gk); all -= c[i][(size_t) b] * (1.0 - gk); c[i][(size_t) b] *= gk; }
                     auto& p = plans[i];
-                    p.trimDb = (float) t;
-                    p.why.add ("BALANCE " + juce::String (t > 0 ? "+" : "") + juce::String (t, 1) + " dB: " + gName[gI] + " sat about "
+                    if (levelsOnFaders) p.faderDb = (float) t; else p.trimDb = (float) t;
+                    p.why.add (juce::String (levelsOnFaders ? "BALANCE (FADER) " : "BALANCE ") + juce::String (t > 0 ? "+" : "") + juce::String (t, 1) + " dB: " + gName[gI] + " sat about "
                                + juce::String (std::abs (was), 1) + " dB " + (was < 0 ? "under" : "over") + " " + (gI == gKit || gI == gRhythm || gI == gBackVox || gI == gKeys ? "their" : "its")
                                + " place in a " + G + " balance" + (gI == gLeadVox ? " in the loudest parts (where a vocal gets buried)" : "")
                                + ". Levels first, then tone: everything below is planned from the balanced mix.");

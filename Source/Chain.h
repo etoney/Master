@@ -98,7 +98,7 @@ struct ChainPlan
             auto* to = new juce::DynamicObject();
             to->setProperty ("kind", t.kind); to->setProperty ("note", t.note); to->setProperty ("rebel", t.rebel);
             to->setProperty ("id", t.id); to->setProperty ("name", t.name); to->setProperty ("role", t.role);
-            to->setProperty ("share", (double) t.share); to->setProperty ("trim", (double) t.trimDb);
+            to->setProperty ("share", (double) t.share); to->setProperty ("trim", (double) t.trimDb); to->setProperty ("fader", (double) t.faderDb);
             to->setProperty ("comp", (double) t.comp); to->setProperty ("compOn", t.compOn);
             to->setProperty ("deess", (double) t.deess); to->setProperty ("deessOn", t.deessOn);
             to->setProperty ("transAtk", (double) t.transAtk); to->setProperty ("transSus", (double) t.transSus); to->setProperty ("transOn", t.transOn);
@@ -163,6 +163,7 @@ struct ChainPlan
                 t.kind = tv.getProperty ("kind", "servant").toString(); t.note = tv.getProperty ("note", "").toString(); t.rebel = (bool) tv.getProperty ("rebel", false);
                 t.id = tv.getProperty ("id", "").toString(); t.name = tv.getProperty ("name", "").toString(); t.role = tv.getProperty ("role", "").toString();
                 t.share = (float) (double) tv.getProperty ("share", 0.0); t.trimDb = (float) (double) tv.getProperty ("trim", 0.0);
+                t.faderDb = (float) (double) tv.getProperty ("fader", 0.0);
                 t.comp = (float) (double) tv.getProperty ("comp", 0.0); t.compOn = tv.getProperty ("compOn", false);
                 t.deess = (float) (double) tv.getProperty ("deess", 0.0); t.deessOn = tv.getProperty ("deessOn", false);
                 t.transAtk = (float) (double) tv.getProperty ("transAtk", 0.0); t.transSus = (float) (double) tv.getProperty ("transSus", 0.0); t.transOn = tv.getProperty ("transOn", false);

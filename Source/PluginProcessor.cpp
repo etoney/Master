@@ -681,6 +681,7 @@ void MasterProcessor::startOver()
     chainPlan = {};
     chainStage = 0;
     chainLog.clear();
+    fadersMoved.clear();
     resetAnalysis();
     ++linkVersion;
 }
@@ -832,7 +833,17 @@ juce::String MasterProcessor::prescribe (bool fromFrozen)
     std::vector<mst::UnmaskPair> unmask;
     if (! tracks.empty())
     {
-        auto tr = mst::planTracks (in, genres[(size_t) target.index], tracks, mixSeries, ridden, keyed);
+        // with Overlord connected the BALANCE moves go on the faders (visible in the mixer); else on TRIM.
+        // After Overlord has moved them (UPDATE), the faders already hold the balance: no second move.
+        const bool onFaders = overlordHere() || ! fadersMoved.empty();
+        auto tr = mst::planTracks (in, genres[(size_t) target.index], tracks, mixSeries, ridden, keyed, true, onFaders);
+        if (! fadersMoved.empty())
+            for (auto& t : tr.tracks)
+                if (fadersMoved.count (t.id) > 0 && std::abs (t.faderDb) > 0.01f)
+                {
+                    t.why.add ("Fader already set by Overlord for this plan: not moved again.");
+                    t.faderDb = 0.0f;
+                }
         unmask = tr.unmask;
         chainPlan.tracks = tr.tracks;
         chainPlan.tracksNote = tr.note;
@@ -1108,7 +1119,11 @@ juce::String MasterProcessor::applyChain()
     for (auto& t : chainPlan.tracks)
     {
         if (peers.count (t.id) == 0 || t.params.empty() || t.rebel || isRebel (t.id)) continue;
-        sendSet (t.id, t.params, "The Master: " + chainPlan.genreName + " mix balance");
+        auto params = t.params;
+        // a BALANCE move nobody put on the fader (Overlord not connected): it goes on TRIM instead
+        if (t.kind == "servant" && std::abs (t.faderDb) > 0.01f && fadersMoved.count (t.id) == 0)
+            params["trim"] = juce::jlimit (-24.0f, 12.0f, t.trimDb + t.faderDb);
+        sendSet (t.id, params, "The Master: " + chainPlan.genreName + " mix balance");
         if (t.kind == "freak")
         {
             auto m = cdlink::Endpoint::makeMessage ("freak-notes");
@@ -1323,6 +1338,7 @@ void MasterProcessor::requestUpdate (std::function<void (const juce::String&)> d
 
 void MasterProcessor::requestPrescribe (std::function<void (const juce::String&)> done, bool fromFrozen)
 {
+    fadersMoved.clear();   // a new prescription: a new BALANCE
     finishWaiting.clear();
     for (auto& [id, p] : peers)
         if (p.kind == "servant" && (bool) p.extra.getProperty ("listening", false)) finishWaiting.insert (id);
@@ -1497,6 +1513,17 @@ juce::var MasterProcessor::linkReport() const
         p->setProperty ("master_bus", steps);
         p->setProperty ("changes", changes);
         p->setProperty ("tracks", tracks);
+        juce::Array<juce::var> bal;
+        for (auto& t : cp.tracks)
+            if (t.kind == "servant" && std::abs (t.faderDb) > 0.01f)
+            {
+                auto* x = new juce::DynamicObject();
+                x->setProperty ("track", t.name); x->setProperty ("role", t.role);
+                x->setProperty ("fader_change_db", (double) t.faderDb);
+                x->setProperty ("done", fadersMoved.count (t.id) > 0);
+                bal.add (juce::var (x));
+            }
+        p->setProperty ("balance_faders", bal);
         p->setProperty ("asked_to_add", adds);
         p->setProperty ("notes", stringsToVar (cp.onTracks));
         p->setProperty ("cant_fix", stringsToVar (cp.cantFix));
@@ -1548,6 +1575,7 @@ void MasterProcessor::onOverlordMessage (const juce::var& m, const juce::String&
 {
     const auto type = m.getProperty ("type", "").toString();
     if (from.isEmpty()) return;
+    overlordSeenMs = juce::Time::getMillisecondCounterHiRes();
     if (type == "master-query")
     {
         auto r = cdlink::Endpoint::makeMessage ("master-report");
@@ -1599,6 +1627,19 @@ void MasterProcessor::onOverlordMessage (const juce::var& m, const juce::String&
     {
         if (chainStage < 2) { finish ("REFINE comes after APPLY and a play-through."); return; }
         finish (refineChain());
+    }
+    else if (cmd == "faders-done")
+    {
+        // Overlord moved the BALANCE faders in the DAW: those moves stay off TRIM at APPLY.
+        // "tracks": the track names it set (the rest, e.g. tracks with volume automation, go on TRIM).
+        if (chainStage == 0) { finish ("Nothing to balance yet: PRESCRIBE first."); return; }
+        std::set<juce::String> names;
+        if (auto* list = m.getProperty ("tracks", {}).getArray()) for (auto& v : *list) names.insert (v.toString());
+        int n = 0;
+        for (auto& t : chainPlan.tracks)
+            if (t.kind == "servant" && std::abs (t.faderDb) > 0.01f && (names.empty() || names.count (t.name) > 0)) { fadersMoved.insert (t.id); ++n; }
+        chainLog.push_back ({ "Overlord", "BALANCE: " + juce::String (n) + " fader" + (n == 1 ? "" : "s") + " set in the mixer", "Levels first: Overlord moved the faders The Master asked for, before anything else was applied.", true });
+        finish ({});
     }
     else if (cmd == "measure-again") { resetAnalysis(); finish ({}); }
     else if (cmd == "start-over") { startOver(); finish ({}); }
