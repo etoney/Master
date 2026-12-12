@@ -1064,6 +1064,28 @@ juce::String MasterProcessor::prescribe (bool fromFrozen)
                                 + " Hz), " + juce::String (clash.gapDb, 1) + " dB apart. Low Blow ducks the bass under each kick; send the kick to its sidechain, then press UPDATE.");
     }
     {
+        // AFTERLIFE: reverb on the lead vocal, asked for only when the reference songs are clearly wetter than
+        // your mix (their tails ring louder after a stop). A dry reference gets no ask: dry is the sound.
+        int lead = -1;
+        for (int i = 0; i < (int) tracks.size(); ++i) if (mst::isLeadVocal (tracks[(size_t) i].role)) { lead = i; break; }
+        bool haveVocalVerb = false;
+        for (auto& h : helpers)
+            if (h.kind == "afterlife")
+            {
+                const auto r = mst::afterlifeRoleOf (h);
+                if (mst::isLeadVocal (r) || mst::roleIs (r, { "Lead Vocal" }) || (lead >= 0 && h.track.equalsIgnoreCase (tracks[(size_t) lead].name))) haveVocalVerb = true;
+            }
+        const float wetter = G.hasSpace() && in.hasSpace() ? G.spaceTailDb - in.tailDb : 0.0f;
+        if (lead >= 0 && ! haveVocalVerb && wetter >= 3.0f)
+        {
+            const auto& name = tracks[(size_t) lead].name;
+            chainPlan.adds.push_back ({ "afterlife", name, G.name + "'s songs have more space than your mix: their tails ring " + juce::String (wetter, 1)
+                                        + " dB louder after a stop (about " + juce::String (G.spaceDecay, 1) + " s long). Put Afterlife on " + name
+                                        + ", after The Servant and Flatliner, then press UPDATE: The Master sets a vocal plate with that decay, a tempo-locked "
+                                        "pre-delay and ducking, so the words stay clear. (Backing vocals: one Afterlife on a bus they share.)" });
+        }
+    }
+    {
         // Flatliner goes on the tracks; the ones already there are set together, so parts on different
         // tracks meet. A Flatliner still on a bus (from before) keeps working for the tracks it carries.
         mst::matchFlatlinerGroups (chainPlan.tracks, helpers, tracks);
