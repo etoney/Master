@@ -387,6 +387,7 @@ void MasterProcessor::getStateInformation (juce::MemoryBlock& destData)
     else state.removeProperty ("customProfile", nullptr);
     state.setProperty ("chainStage", chainStage, nullptr);
     state.setProperty ("autoRebel", autoRebelled.joinIntoString ("\n"), nullptr);
+    state.setProperty ("everAsked", everAsked.joinIntoString ("\n"), nullptr);
     if (chainPlan.valid) state.setProperty ("chainPlan", juce::JSON::toString (chainPlan.toVar(), true), nullptr);
     else state.removeProperty ("chainPlan", nullptr);
     if (auto xml = state.createXml()) copyXmlToBinary (*xml, destData);
@@ -412,6 +413,8 @@ void MasterProcessor::setStateInformation (const void* data, int sizeInBytes)
             chainStage = state.getProperty ("chainStage", 0);
             autoRebelled = juce::StringArray::fromLines (state.getProperty ("autoRebel", "").toString());
             autoRebelled.removeEmptyStrings();
+            everAsked = juce::StringArray::fromLines (state.getProperty ("everAsked", "").toString());
+            everAsked.removeEmptyStrings();
             const auto cp = state.getProperty ("chainPlan", "").toString();
             chainPlan = cp.isNotEmpty() ? mst::ChainPlan::fromVar (juce::JSON::parse (cp)) : mst::ChainPlan {};
             if (! chainPlan.valid) chainStage = 0;
@@ -713,7 +716,11 @@ juce::String MasterProcessor::prescribe (bool fromFrozen)
     const auto target = resolveTarget (in);
     const auto& genres = library.genres();
     if (target.index < 0 || target.index >= (int) genres.size()) return "No genre profile to aim for.";
-    const auto askedBefore = chainPlan.adds;   // what the last prescription asked you to add
+    // what earlier prescriptions asked you to add. Once a plugin is in, later prescriptions stop listing it,
+    // so this remembers every ask: a plugin you added because The Master asked is never treated as yours
+    for (auto& a : chainPlan.adds)
+        everAsked.addIfNotAlreadyThere (a.kind + "|" + a.track.toLowerCase());
+    const auto askedBefore = chainPlan.adds;
     chainPlan = mst::planChain (in, genres[(size_t) target.index], headroomMode());
 
     // The Servants on the tracks: tone, compression and balance shared out to the tracks that cause them
@@ -876,6 +883,7 @@ juce::String MasterProcessor::prescribe (bool fromFrozen)
             if (h.kind == "freak")   // asked for when it sits on (or over) a track that hides the vocal
                 for (auto& u : unmask) if (u.owner == mst::Owner::leadVocal && mst::freakCovers (h.track, tracks[u.loser])) asked = true;
             for (auto& a : askedBefore) if (a.kind == h.kind && a.track.equalsIgnoreCase (h.track)) asked = true;
+            if (everAsked.contains (h.kind + "|" + h.track.toLowerCase())) asked = true;
             if (h.kind == "chopshop")
                 for (auto& sv : chainPlan.tracks) if (sv.kind == "servant" && sv.name.equalsIgnoreCase (h.track) && mst::wantsDrumClip (sv)) asked = true;
             if (h.kind == "dominatrix")

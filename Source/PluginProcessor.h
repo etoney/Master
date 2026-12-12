@@ -210,6 +210,7 @@ private:
     juce::CriticalSection nameLock;
     juce::String myTrackName;         // the channel The Master sits on (the master bus); other channels are tracks
     juce::StringArray autoRebelled;   // "kind|track" of plugins The Master switched to REBEL itself (once each)
+    juce::StringArray everAsked;      // "kind|track" of every plugin a prescription asked you to add (asked once = asked)
     static void mergeEnv (std::map<juce::int64, float>& hist, const juce::var& env, const char* key, bool keepSilence = false);
     cdlink::EnvTap env;
     std::unique_ptr<cdlink::Endpoint> link;
