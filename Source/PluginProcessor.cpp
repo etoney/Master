@@ -388,6 +388,7 @@ void MasterProcessor::getStateInformation (juce::MemoryBlock& destData)
     state.setProperty ("chainStage", chainStage, nullptr);
     state.setProperty ("autoRebel", autoRebelled.joinIntoString ("\n"), nullptr);
     state.setProperty ("everAsked", everAsked.joinIntoString ("\n"), nullptr);
+    state.setProperty ("polishLocks", polishLocks.joinIntoString ("\n"), nullptr);
     if (chainPlan.valid) state.setProperty ("chainPlan", juce::JSON::toString (chainPlan.toVar(), true), nullptr);
     else state.removeProperty ("chainPlan", nullptr);
     if (auto xml = state.createXml()) copyXmlToBinary (*xml, destData);
@@ -414,6 +415,8 @@ void MasterProcessor::setStateInformation (const void* data, int sizeInBytes)
             autoRebelled = juce::StringArray::fromLines (state.getProperty ("autoRebel", "").toString());
             autoRebelled.removeEmptyStrings();
             everAsked = juce::StringArray::fromLines (state.getProperty ("everAsked", "").toString());
+            polishLocks = juce::StringArray::fromLines (state.getProperty ("polishLocks", "").toString());
+            polishLocks.removeEmptyStrings();
             everAsked.removeEmptyStrings();
             const auto cp = state.getProperty ("chainPlan", "").toString();
             chainPlan = cp.isNotEmpty() ? mst::ChainPlan::fromVar (juce::JSON::parse (cp)) : mst::ChainPlan {};
@@ -653,13 +656,37 @@ std::vector<MasterProcessor::StepStatus> MasterProcessor::chainStatus() const
     return out;
 }
 
+bool MasterProcessor::polishLocked (const juce::String& peerId, const juce::String& param) const
+{
+    if (polishLocks.isEmpty()) return false;
+    const auto it = peers.find (peerId);
+    if (it == peers.end()) return false;
+    const auto track = it->second.extra.getProperty ("track", "").toString();
+    return polishLocks.contains ((it->second.kind + "|" + track + "|" + param).toLowerCase());
+}
+
 void MasterProcessor::sendSet (const juce::String& peerId, const std::map<juce::String, float>& params, const juce::String& note)
 {
     // REBEL: nothing goes to a plugin you've taken back (only REBEL itself)
     if (isRebel (peerId) && ! (params.size() == 1 && params.count ("rebel") == 1)) return;
     auto m = cdlink::Endpoint::makeMessage ("set");
     auto* o = new juce::DynamicObject();
-    for (auto& [k, v] : params) o->setProperty (k, (double) v);
+    juce::StringArray kept;
+    for (auto& [k, v] : params)
+    {
+        if (polishLocked (peerId, k)) { kept.add (k); continue; }   // POLISH: your fine-tuning stays
+        o->setProperty (k, (double) v);
+    }
+    if (! kept.isEmpty())
+    {
+        const auto it = peers.find (peerId);
+        const auto who = it != peers.end() ? it->second.name + " on " + it->second.extra.getProperty ("track", "").toString() : juce::String ("a plugin");
+        juce::String line = "POLISH: kept " + kept.joinIntoString (", ").toUpperCase() + " on " + who + " as you set it";
+        bool seen = false;
+        for (auto& c : chainLog) if (c.title == line) seen = true;
+        if (! seen) chainLog.push_back ({ "The Master", line, "You fine-tuned it after the mix; the rest of the mix was brought back to the reference around it.", true });
+        if (o->getProperties().isEmpty()) return;
+    }
     m->setProperty ("params", juce::var (o));
     m->setProperty ("note", note);
     link->send (m, peerId);
@@ -667,6 +694,7 @@ void MasterProcessor::sendSet (const juce::String& peerId, const std::map<juce::
 
 void MasterProcessor::startOver()
 {
+    polishLocks.clear();   // a new mix: your POLISH moves start fresh
     // pass-through settings: nothing these plugins do changes the level or tone while The Master listens again
     static const std::map<juce::String, std::map<juce::String, float>> neutral {
         { "chopshop",   { { "inputDb", 0.0f }, { "outputDb", 0.0f }, { "mix", 0.0f }, { "color", 0.0f }, { "gainMatch", 0.0f } } },
@@ -1462,6 +1490,11 @@ juce::var MasterProcessor::linkReport() const
     o->setProperty ("stage", chainStage == 0 ? "not prescribed" : chainStage == 1 ? "prescribed" : "applied");
     o->setProperty ("next_step", nextStepName());
     o->setProperty ("update_pending", chainOutdated());
+    {
+        juce::Array<juce::var> pl;
+        for (auto& k : polishLocks) pl.add (k);
+        o->setProperty ("polish_locks", pl);   // POLISH: "kind|track|param" kept as you set them
+    }
     o->setProperty ("waiting_for_servants", isWaitingForServants());
     o->setProperty ("listening", isListening());
     o->setProperty ("output", headroomMode() ? "-6 dB (headroom for a separate mastering step)" : "-1 dB (finished master)");
@@ -1677,6 +1710,24 @@ void MasterProcessor::onOverlordMessage (const juce::var& m, const juce::String&
             if (t.kind == "servant" && std::abs (t.faderDb) > 0.01f && (names.empty() || names.count (t.name) > 0)) { fadersMoved.insert (t.id); ++n; }
         chainLog.push_back ({ "Overlord", "BALANCE: " + juce::String (n) + " fader" + (n == 1 ? "" : "s") + " set in the mixer", "Levels first: Overlord moved the faders The Master asked for, before anything else was applied.", true });
         finish ({});
+    }
+    else if (cmd == "polish")
+    {
+        // Overlord: the controls you fine-tuned after the mix ("locks": [{kind, track, param}], "clear": true to forget
+        // them). From now on The Master never changes those; with a prescription in place it plans again from what it
+        // has just heard and brings everything else back to the reference around your moves.
+        if (chainStage == 0) { finish ("POLISH comes after the mix: PRESCRIBE and APPLY first."); return; }
+        if ((bool) m.getProperty ("clear", false)) polishLocks.clear();
+        if (auto* list = m.getProperty ("locks", {}).getArray())
+            for (auto& v : *list)
+            {
+                const auto kind = v.getProperty ("kind", "").toString(), track = v.getProperty ("track", "").toString(), param = v.getProperty ("param", "").toString();
+                if (kind.isNotEmpty() && track.isNotEmpty() && param.isNotEmpty()) polishLocks.addIfNotAlreadyThere ((kind + "|" + track + "|" + param).toLowerCase());
+            }
+        if (isWaitingForServants()) { finish ("Busy: waiting for the Servants to finish."); return; }
+        chainLog.push_back ({ "Overlord", "POLISH: " + juce::String (polishLocks.size()) + " control" + (polishLocks.size() == 1 ? "" : "s") + " kept as you set them",
+                              "Your fine-tuning after the mix. The Master plans the rest around it.", true });
+        requestUpdate (finish);
     }
     else if (cmd == "measure-again") { resetAnalysis(); finish ({}); }
     else if (cmd == "start-over") { startOver(); finish ({}); }

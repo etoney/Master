@@ -1527,6 +1527,25 @@ int main (int argc, char** argv)
                    && log != nullptr && log->size() == (int) p.getLog().size() && dom.sets == 1,
                    "Overlord: a second APPLY is refused; the report shows applied and the whole change log");
         }
+        {
+            // POLISH: you fine-tuned the guitar's TRIM after the mix; The Master plans again and never touches it
+            ovResult = juce::var();
+            const int setsBefore = gtr.sets;
+            gtr.params["trim"] = 2.5;   // your move
+            auto pol = cdlink::Endpoint::makeMessage ("master-command"); pol->setProperty ("command", "polish");
+            juce::Array<juce::var> locks;
+            { auto* l = new juce::DynamicObject(); l->setProperty ("kind", "servant"); l->setProperty ("track", "Rhythm Gtr"); l->setProperty ("param", "trim"); locks.add (juce::var (l)); }
+            pol->setProperty ("locks", locks);
+            overlord.send (pol);
+            for (int i = 0; i < 240 && ! ovResult.isObject(); ++i) { sendStatus (gtr, {}, gtrX()); sendStatus (vox, {}, voxX()); pump (25); }
+            pump (300);
+            const auto* pl = ovResult.getProperty ("report", {}).getProperty ("polish_locks", {}).getArray();
+            bool logged = false; for (auto& e : p.getLog()) if (e.title.startsWith ("POLISH: kept TRIM on")) logged = true;
+            check ((bool) ovResult.getProperty ("ok", false) && pl != nullptr && pl->contains ("servant|rhythm gtr|trim"),
+                   "Overlord POLISH: The Master keeps the locked control and says so in its report (" + ovResult.getProperty ("error", "").toString() + ")");
+            check (gtr.sets > setsBefore && ! gtr.lastSet.getProperty ("params", {}).hasProperty ("trim") && std::abs (gtr.params["trim"] - 2.5) < 0.01 && logged,
+                   juce::String::formatted ("POLISH: the guitar's Servant got its new plan without TRIM, your +2.5 dB stays, and the log says so (%d new sets)", gtr.sets - setsBefore));
+        }
         check (p.isFixOn() && p.currentFixParams().loudOn && std::abs (p.currentFixParams().gainDb) < 0.01f && ! p.currentFixParams().dynOn && ! p.currentFixParams().stereoOn,
                "The Master's own part: EQ + safety limiter only");
         pump (800);
